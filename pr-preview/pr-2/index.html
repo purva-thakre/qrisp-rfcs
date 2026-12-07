@@ -113,7 +113,7 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <div class="alert note"><p class="alert-title">Note</p><p>Whenever a generic <code>QuantumVariable</code> is described as an input to an in-place adder, it refers only to the subtypes that allow a numerical value to be encoded in them. Thus, this document excludes <code>QuantumChar</code> and <code>QuantumString</code> from the discussion.</p></div>
 
 <p>Every adder does the same fundamental thing: <span class="arithmatex">\(b \mathrel{+}= a\)</span> on generic <code>QuantumVariable</code> objects in static and/or dynamic mode. The first operand <code>a</code> can be either a classical integer, a <code>BigInteger</code> or a <code>QuantumVariable</code>. The second operand <code>b</code> is always a <code>QuantumVariable</code> and is where the result is stored such that the addition happens in place. Beyond the two operands, an adder may accept a carry-in qubit (an incoming carry from a previous addition), a carry-out qubit (to capture overflow), and a control qubit (so the addition only happens when the control <code>QuantumVariable</code> is in state <code>1</code>). The adders differ in how they compute and propagate carries through the qubit chain, and in which of these optional inputs they support.</p>
-<p>But, as stated previously, they are all inconsistently defined in Qrisp. This section provides a description of how each in-place adder works and where it stands in terms of moving towards a unified interface. The Cuccaro and Gidney adders were refactored recently and now serve as the reference design that the other adders are being brought in line with (except the venting based Gidney adder). The Thapliyal adder, Remaud adder, and Fourier adder all have open PRs that refactor them to match the Cuccaro/Gidney interface.</p>
+<p>But, as stated previously, they are all inconsistently defined in Qrisp. This section provides a description of how each in-place adder works and where it stands in terms of moving towards a unified interface. The Cuccaro and Gidney adders were refactored recently and now serve as the reference design that the other adders are being brought in line with (except the venting based Gidney adder). The Thapliyal adder (<a href="https://github.com/eclipse-qrisp/Qrisp/pull/714">PR #714</a>), Remaud adder (<a href="https://github.com/eclipse-qrisp/Qrisp/pull/1001">PR #1001</a>), and Fourier adder (<a href="https://github.com/eclipse-qrisp/Qrisp/pull/960">PR #960</a>) all have open PRs that refactor them to match the Cuccaro/Gidney interface.</p>
 <table>
 <thead>
 <tr>
@@ -237,7 +237,7 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <h3 id="gidney-adder">Gidney Adder</h3>
 <p>Gidney is an AND-based adder from <a href="https://arxiv.org/abs/1709.06648">arXiv:1709.06648</a>. Same signature and same input flexibility as Cuccaro.</p>
 <p>Like Cuccaro, this is a ripple-carry adder that walks through the register bit by bit. The difference is in how it computes carries. Instead of MAJ/UMA gates, it uses AND gates (a type of Toffoli gate that can be uncomputed with a single measurement). The AND gate computes whether two bits are both 1. By chaining these together with CNOT gates, the adder builds up the carry chain.</p>
-<p>The big advantage shows up when <code>a</code> is classical. The paper describes only quantum-quantum addition, but the Qrisp implementation adds a semi-classical carry chain that never encodes <code>a</code> into qubits at all. It applies controlled gates based on the bits of the classical value. This skips the temporary register that Cuccaro needs, saving qubits and gates.</p>
+<p>A practical advantage appears when <code>a</code> is classical. The paper describes only quantum-quantum addition (plus controlled and out-of-place variants), but Qrisp specializes the same carry chain for classical <code>a</code>: it reads the bits of the classical value and uses them as controls, so <code>a</code> is never encoded into qubits. This avoids the temporary register that Cuccaro needs, saving qubits and gates. The classical-constant formulation of this idea is due to Häner, Roetteler, and Svore (<a href="https://arxiv.org/abs/1611.07995">arXiv:1611.07995</a>).</p>
 <p>The Gidney adder has the same <span class="arithmatex">\(O(n)\)</span> depth as the Cuccaro adder for quantum-quantum addition, but it uses <span class="arithmatex">\(O(n)\)</span> carry ancillae (the carry chain keeps one ancilla per bit) rather than Cuccaro's single ancilla. For classical-quantum addition it's more efficient because it avoids the temporary encoding. In detail, the paper's <span class="arithmatex">\(n\)</span>-bit adder has a T-count of <span class="arithmatex">\(4n + O(1)\)</span>, a measurement depth of <span class="arithmatex">\(2n + O(1)\)</span>, and requires <span class="arithmatex">\(n\)</span> ancillae. Each temporary logical-AND costs 4 T gates and has measurement depth 2, and its uncomputation costs no T gates.</p>
 <p>The Qrisp Gidney adder implementation has <code>@custom_control</code>, full carry support, and works in both modes.</p>
 <h3 id="fourier-adder">Fourier Adder</h3>
@@ -256,10 +256,10 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 
 <h3 id="qcla-adder">QCLA Adder</h3>
 <p>QCLA is a carry-lookahead adder based on <a href="https://arxiv.org/abs/2304.02921">arXiv:2304.02921</a> that uses a Brent-Kung tree to compute all carries in parallel, achieving <span class="arithmatex">\(O(\log n)\)</span> T-depth and <span class="arithmatex">\(O(n)\)</span> T gates at the cost of <span class="arithmatex">\(O(n)\)</span> ancilla qubits. It supports classical-quantum and quantum-quantum inputs, has a <code>ctrl</code> parameter but no carry-in or carry-out, and does not use the <code>@custom_control</code> decorator.</p>
-<div class="alert caution"><p class="alert-title">Caution</p><p>Planned for deprecation and removal. </p></div>
+<div class="alert caution"><p class="alert-title">Caution</p><p>Deprecated in <a href="https://github.com/eclipse-qrisp/Qrisp/pull/1028">#1028</a>; removal is tracked in <a href="https://github.com/eclipse-qrisp/Qrisp/issues/1029">#1029</a> for Qrisp v0.12.</p></div>
 
 <h3 id="thapliyal-adder">Thapliyal Adder</h3>
-<p>Similar to Cuccaro, this walks through the register bit by bit. But instead of MAJ/UMA gates, it uses TR gates, a distinct reversible gate built from one Controlled-V gate, one CNOT gate, and two Controlled-<span class="arithmatex">\(V^\dagger\)</span> gates (quantum cost 4), where V is the <span class="arithmatex">\(\sqrt{X}\)</span> (square root of NOT) gate and <span class="arithmatex">\(V^\dagger\)</span> is its inverse. The TR gate realizes the Boolean functions <span class="arithmatex">\(A \cdot \bar{B} \oplus C\)</span> and <span class="arithmatex">\(A \oplus B\)</span>. The carry ripples forward through the chain, and on the way back the sum bits are completed. Linear depth, similar ancilla cost to Cuccaro.</p>
+<p>Similar to Cuccaro, this walks through the register bit by bit. But instead of MAJ/UMA gates, it uses TR gates, a distinct reversible gate built from one Controlled-V gate, one CNOT gate, and two Controlled-<span class="arithmatex">\(V^\dagger\)</span> gates (quantum cost 4), where V is the <span class="arithmatex">\(\sqrt{X}\)</span> gate and <span class="arithmatex">\(V^\dagger\)</span> is its inverse. The TR gate realizes the Boolean functions <span class="arithmatex">\(A \cdot \bar{B} \oplus C\)</span> and <span class="arithmatex">\(A \oplus B\)</span>. The carry ripples forward through the chain, and on the way back the sum bits are completed. Linear depth, similar ancilla cost to Cuccaro.</p>
 <p>The paper gives two ripple-carry designs, both using TR gates and both without ancilla input bits. The no-input-carry design (Section 4) has a quantum cost of <span class="arithmatex">\(13n - 8\)</span> and a propagation delay of <span class="arithmatex">\((11n - 4)\Delta\)</span>. The with-input-carry design (Section 5) has a quantum cost of <span class="arithmatex">\(15n - 6\)</span> and a delay of <span class="arithmatex">\((9n + 1)\Delta\)</span>. Qrisp uses the TR gate and allocates one output qubit for the carry; cost and depth remain linear in both cases.</p>
 <p>Currently this exists as <code>thapliyal_procedure</code>, a low-level function that takes a <code>QuantumCircuit</code> object and raw qubit lists. It only works in static mode. <code>inpl_add</code> (the legacy dispatcher in <code>ripple_carry_adder.py</code>) calls it internally.</p>
 <div class="alert important"><p class="alert-title">Important</p><p>Work is in progress to refactor this adder and bring it in-line with the Cuccaro adder.</p></div>
@@ -562,11 +562,130 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 </ul>
 <h3 id="removals">Removals</h3>
 <ul>
-<li><code>qcla</code> and all its helpers (<code>cq_qcla</code>, <code>qq_qcla</code>, the Brent-Kung tree implementations). Deprecated first, then removed.</li>
+<li><code>qcla</code> and all its helpers (<code>cq_qcla</code>, <code>qq_qcla</code>, the Brent-Kung tree implementations). Deprecated in <a href="https://github.com/eclipse-qrisp/Qrisp/pull/1028">#1028</a>; removal is tracked in <a href="https://github.com/eclipse-qrisp/Qrisp/issues/1029">#1029</a> for Qrisp v0.12.</li>
 </ul>
 <h3 id="migration">Migration</h3>
 <ul>
 <li><strong>Users calling adders directly</strong>: no change needed. <code>cuccaro_adder(a, b)</code> still works.</li>
 <li><strong>Users passing adders to <code>inpl_add</code></strong>: replace <code>adder="thapliyal"</code> with <code>adder=thapliyal_adder</code> (the wrapped instance).</li>
 <li><strong>Users with custom adders</strong>: wrap with <code>@QuantumAdder</code> or <code>QuantumAdder(my_func)</code> to get <code>.ammend()</code>, <code>.verify()</code>, and type compatibility. Pass an <code>AdderCapabilities</code> object to declare native support; the conservative defaults apply if omitted.</li>
+</ul>
+<h2 id="implementation-plan">Implementation plan</h2>
+<p>Prerequisite: the <a href="https://github.com/purva-thakre/qrisp-rfcs/pull/5">QubitArray RFC</a> must land first; the generalized signature and the amending/verification plumbing depend on <code>QubitArray</code>.</p>
+<p>Each PR below is self-contained: it lands with its own tests, keeps existing tests green, and does not require a later PR to be useful. Where an open refactor already exists (Remaud, Thapliyal, Fourier), the row below is the remaining work to bring it onto <code>QuantumAdder</code>, not a duplicate.</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>PR</th>
+<th>Owner</th>
+<th>Depends on</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Add <code>QuantumAdder</code>, <code>AdderCapabilities</code>, <code>_validate_and_normalize_inputs</code>, and the capability-classification helpers. No built-in adder behavior changes yet; test with dummy adders.</td>
+<td>Purva</td>
+<td>QubitArray RFC</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Refactor <code>ammend_inpl_adder</code> into <code>amend</code>: fix the spelling and argument order, remove dead code, make it mode-agnostic, and wire <code>QuantumAdder.amend()</code>.</td>
+<td>Purva</td>
+<td>1</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Refactor <code>inpl_adder_test</code> into a mode-agnostic verification suite and wire <code>QuantumAdder.verify()</code>.</td>
+<td>Purva</td>
+<td>1, 2</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Wrap <code>cuccaro_adder</code> as a <code>QuantumAdder</code>, declare its capabilities, and move input validation out of the raw adder.</td>
+<td>Purva</td>
+<td>1</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Wrap <code>gidney_adder</code> as a <code>QuantumAdder</code>, declare its capabilities, preserve the classical path, and move input validation out of the raw adder.</td>
+<td>Purva</td>
+<td>1</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Wrap <code>gidney_cq_venting_adder</code> as a <code>QuantumAdder</code> with CQ-only, dynamic-only, and <code>min_size</code> metadata, and move input validation out of the raw adder.</td>
+<td>Purva</td>
+<td>1</td>
+</tr>
+<tr>
+<td>7</td>
+<td>Wrap <a href="https://github.com/eclipse-qrisp/Qrisp/pull/960"><code>fourier_adder</code></a> as a <code>QuantumAdder</code>, declare its capabilities, move input validation out of the raw adder, and settle the <code>perform_QFT</code> handling (<a href="#unresolved-questions">unresolved question 1</a>).</td>
+<td>Purva</td>
+<td>1</td>
+</tr>
+<tr>
+<td>8</td>
+<td>Refactor <code>inpl_add</code> to accept a <code>QuantumAdder</code>, validate calls via <code>capabilities.supports(...)</code>, and choose a default (<a href="#unresolved-questions">unresolved question 3</a>).</td>
+<td>Purva</td>
+<td>1, 3, 4, 5, 7</td>
+</tr>
+<tr>
+<td>9</td>
+<td>Propagate the <code>adder</code>/<code>inpl_adder</code> parameter through multiplication, Montgomery reduction, and Shor.</td>
+<td>Purva</td>
+<td>8</td>
+</tr>
+<tr>
+<td>10</td>
+<td>Propagate the <code>adder</code> parameter through comparisons and shared arithmetic utilities.</td>
+<td>Purva</td>
+<td>8</td>
+</tr>
+<tr>
+<td>11</td>
+<td>Remove <code>qcla</code>, <code>cq_qcla</code>, <code>qq_qcla</code>, and the Brent–Kung helpers; deprecation already landed in <a href="https://github.com/eclipse-qrisp/Qrisp/pull/1028">#1028</a>, and removal is tracked in <a href="https://github.com/eclipse-qrisp/Qrisp/issues/1029">#1029</a> for Qrisp v0.12. Update tests, exports, and docs.</td>
+<td>Purva</td>
+<td>8, 9, 10</td>
+</tr>
+<tr>
+<td>12</td>
+<td>Refactor <a href="https://github.com/eclipse-qrisp/Qrisp/pull/1001"><code>remaud_adder</code></a> to the general signature: <code>c_in</code>/<code>c_out</code>/<code>ctrl</code>, <code>@custom_control</code>, mode-agnostic, and unequal register sizes.</td>
+<td>Diego</td>
+<td>1, 2</td>
+</tr>
+<tr>
+<td>13</td>
+<td>Refactor the <a href="https://github.com/eclipse-qrisp/Qrisp/pull/714">Thapliyal procedure</a> into a public <code>thapliyal_adder</code> with the general signature, carry/control support, and both modes.</td>
+<td>Bruno</td>
+<td>1, 2</td>
+</tr>
+<tr>
+<td>14</td>
+<td>Follow-up to <a href="https://github.com/eclipse-qrisp/Qrisp/pull/1001">#1001</a>: wrap Remaud as a <code>QuantumAdder</code>, declare its capabilities, and add classical-quantum support (native or via <code>amend</code>) with tests.</td>
+<td>Purva</td>
+<td>1, 3, 12</td>
+</tr>
+<tr>
+<td>15</td>
+<td>Follow-up to <a href="https://github.com/eclipse-qrisp/Qrisp/pull/714">#714</a>: wrap Thapliyal as a <code>QuantumAdder</code>, declare its capabilities, and add the semi-classical classical-quantum path with tests.</td>
+<td>Purva</td>
+<td>1, 3, 13</td>
+</tr>
+<tr>
+<td>16</td>
+<td>Update docs, changelog, and migration guide for <code>QuantumAdder</code>, <code>amend</code>, <code>verify</code>, and the new <code>inpl_add</code> behavior.</td>
+<td>Purva</td>
+<td>all</td>
+</tr>
+</tbody>
+</table>
+<p>Notes:</p>
+<ul>
+<li>PRs 12 and 13 can run in parallel with 2–11 once the core interface (PR 1) exists.</li>
+<li>PRs 14 and 15 follow the corresponding refactor (12 and 13, respectively).</li>
+<li>PR 8 can land before the Remaud and Thapliyal wrappers by choosing its default from the adders already wrapped; PRs 14 and 15 then extend the available set.</li>
+<li>PRs 9 and 10 may be split further by subsystem if review becomes unwieldy; this does not change the public interface.</li>
+<li>The Takahashi and DKRS adders from <a href="#additional-adders">Additional adders</a> are follow-up/community contributions, not part of this RFC's required PR set.</li>
 </ul>
