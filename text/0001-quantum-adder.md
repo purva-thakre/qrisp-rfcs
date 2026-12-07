@@ -77,7 +77,7 @@ Gidney is an AND-based adder from [arXiv:1709.06648](https://arxiv.org/abs/1709.
 
 Like Cuccaro, this is a ripple-carry adder that walks through the register bit by bit. The difference is in how it computes carries. Instead of MAJ/UMA gates, it uses AND gates (a type of Toffoli gate that can be uncomputed with a single measurement). The AND gate computes whether two bits are both 1. By chaining these together with CNOT gates, the adder builds up the carry chain.
 
-The big advantage shows up when `a` is classical. The paper describes only quantum-quantum addition, but the Qrisp implementation adds a semi-classical carry chain that never encodes `a` into qubits at all. It applies controlled gates based on the bits of the classical value. This skips the temporary register that Cuccaro needs, saving qubits and gates.
+A practical advantage appears when `a` is classical. The paper describes only quantum-quantum addition (plus controlled and out-of-place variants), but Qrisp specializes the same carry chain for classical `a`: it reads the bits of the classical value and uses them as controls, so `a` is never encoded into qubits. This avoids the temporary register that Cuccaro needs, saving qubits and gates. The classical-constant formulation of this idea is due to Häner, Roetteler, and Svore ([arXiv:1611.07995](https://arxiv.org/abs/1611.07995)).
 
 The Gidney adder has the same $O(n)$ depth as the Cuccaro adder for quantum-quantum addition, but it uses $O(n)$ carry ancillae (the carry chain keeps one ancilla per bit) rather than Cuccaro's single ancilla. For classical-quantum addition it's more efficient because it avoids the temporary encoding. In detail, the paper's $n$-bit adder has a T-count of $4n + O(1)$, a measurement depth of $2n + O(1)$, and requires $n$ ancillae. Each temporary logical-AND costs 4 T gates and has measurement depth 2, and its uncomputation costs no T gates.
 
@@ -118,7 +118,7 @@ QCLA is a carry-lookahead adder based on [arXiv:2304.02921](https://arxiv.org/ab
 
 ### Thapliyal Adder
 
-Similar to Cuccaro, this walks through the register bit by bit. But instead of MAJ/UMA gates, it uses TR gates, a distinct reversible gate built from one Controlled-V gate, one CNOT gate, and two Controlled-$V^\dagger$ gates (quantum cost 4), where V is the $\sqrt{X}$ (square root of NOT) gate and $V^\dagger$ is its inverse. The TR gate realizes the Boolean functions $A \cdot \bar{B} \oplus C$ and $A \oplus B$. The carry ripples forward through the chain, and on the way back the sum bits are completed. Linear depth, similar ancilla cost to Cuccaro.
+Similar to Cuccaro, this walks through the register bit by bit. But instead of MAJ/UMA gates, it uses TR gates, a distinct reversible gate built from one Controlled-V gate, one CNOT gate, and two Controlled-$V^\dagger$ gates (quantum cost 4), where V is the $\sqrt{X}$ gate and $V^\dagger$ is its inverse. The TR gate realizes the Boolean functions $A \cdot \bar{B} \oplus C$ and $A \oplus B$. The carry ripples forward through the chain, and on the way back the sum bits are completed. Linear depth, similar ancilla cost to Cuccaro.
 
 The paper gives two ripple-carry designs, both using TR gates and both without ancilla input bits. The no-input-carry design (Section 4) has a quantum cost of $13n - 8$ and a propagation delay of $(11n - 4)\Delta$. The with-input-carry design (Section 5) has a quantum cost of $15n - 6$ and a delay of $(9n + 1)\Delta$. Qrisp uses the TR gate and allocates one output qubit for the carry; cost and depth remain linear in both cases.
 
