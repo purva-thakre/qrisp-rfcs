@@ -31,7 +31,7 @@ Wrapping each adder in a `QuantumAdder` class gives them a shared type, puts the
 
 Every adder does the same fundamental thing: $b \mathrel{+}= a$ on generic `QuantumVariable` objects in static and/or dynamic mode. The first operand `a` can be either a classical integer, a `BigInteger` or a `QuantumVariable`. The second operand `b` is always a `QuantumVariable` and is where the result is stored such that the addition happens in place. Beyond the two operands, an adder may accept a carry-in qubit (an incoming carry from a previous addition), a carry-out qubit (to capture overflow), and a control qubit (so the addition only happens when the control `QuantumVariable` is in state `1`). The adders differ in how they compute and propagate carries through the qubit chain, and in which of these optional inputs they support.
 
-But, as stated previously, they are all inconsistently defined in Qrisp. This section provides a description of how each in-place adder works and where it stands in terms of moving towards a unified interface. The Cuccaro and Gidney adders were refactored recently and now serve as the reference design that the other adders are being brought in line with (except the venting based Gidney adder). The Thapliyal adder, Remaud adder, and Fourier adder all have open PRs that refactor them to match the Cuccaro/Gidney interface.
+But, as stated previously, they are all inconsistently defined in Qrisp. This section provides a description of how each in-place adder works and where it stands in terms of moving towards a unified interface. The Cuccaro and Gidney adders were refactored recently and now serve as the reference design that the other adders are being brought in line with (except the venting based Gidney adder). The Thapliyal adder ([PR #714](https://github.com/eclipse-qrisp/Qrisp/pull/714)), Remaud adder ([PR #1001](https://github.com/eclipse-qrisp/Qrisp/pull/1001)), and Fourier adder ([PR #960](https://github.com/eclipse-qrisp/Qrisp/pull/960)) all have open PRs that refactor them to match the Cuccaro/Gidney interface.
 
 
 | Adder | How it adds | Depth | Ancillas | Carry-in | Carry-out | Control | Modes | Refactored? |
@@ -114,7 +114,7 @@ With the current Qrisp implementation, `a` and `b` must be the same size. `z` is
 QCLA is a carry-lookahead adder based on [arXiv:2304.02921](https://arxiv.org/abs/2304.02921) that uses a Brent-Kung tree to compute all carries in parallel, achieving $O(\log n)$ T-depth and $O(n)$ T gates at the cost of $O(n)$ ancilla qubits. It supports classical-quantum and quantum-quantum inputs, has a `ctrl` parameter but no carry-in or carry-out, and does not use the `@custom_control` decorator.
 
 > [!CAUTION]
-> Planned for deprecation and removal. 
+> Deprecated in [#1028](https://github.com/eclipse-qrisp/Qrisp/pull/1028); removal is tracked in [#1029](https://github.com/eclipse-qrisp/Qrisp/issues/1029) for Qrisp v0.12.
 
 ### Thapliyal Adder
 
@@ -456,10 +456,45 @@ Neither adder is needed for the initial `QuantumAdder` class. They can be implem
 
 ### Removals
 
-- `qcla` and all its helpers (`cq_qcla`, `qq_qcla`, the Brent-Kung tree implementations). Deprecated first, then removed.
+- `qcla` and all its helpers (`cq_qcla`, `qq_qcla`, the Brent-Kung tree implementations). Deprecated in [#1028](https://github.com/eclipse-qrisp/Qrisp/pull/1028); removal is tracked in [#1029](https://github.com/eclipse-qrisp/Qrisp/issues/1029) for Qrisp v0.12.
 
 ### Migration
 
 - **Users calling adders directly**: no change needed. `cuccaro_adder(a, b)` still works.
 - **Users passing adders to `inpl_add`**: replace `adder="thapliyal"` with `adder=thapliyal_adder` (the wrapped instance).
 - **Users with custom adders**: wrap with `@QuantumAdder` or `QuantumAdder(my_func)` to get `.ammend()`, `.verify()`, and type compatibility. Pass an `AdderCapabilities` object to declare native support; the conservative defaults apply if omitted.
+
+## Implementation plan
+[implementation-plan]: #implementation-plan
+
+Prerequisite: the [QubitArray RFC](https://github.com/purva-thakre/qrisp-rfcs/pull/5) must land first; the generalized signature and the amending/verification plumbing depend on `QubitArray`.
+
+Each PR below is self-contained: it lands with its own tests, keeps existing tests green, and does not require a later PR to be useful. Where an open refactor already exists (Remaud, Thapliyal, Fourier), the row below is the remaining work to bring it onto `QuantumAdder`, not a duplicate.
+
+| # | PR | Owner | Depends on |
+|---|----|-------|------------|
+| 1 | Add `QuantumAdder`, `AdderCapabilities`, `_validate_and_normalize_inputs`, and the capability-classification helpers. No built-in adder behavior changes yet; test with dummy adders. | Purva | QubitArray RFC |
+| 2 | Refactor `ammend_inpl_adder` into `amend`: fix the spelling and argument order, remove dead code, make it mode-agnostic, and wire `QuantumAdder.amend()`. | Purva | 1 |
+| 3 | Refactor `inpl_adder_test` into a mode-agnostic verification suite and wire `QuantumAdder.verify()`. | Purva | 1, 2 |
+| 4 | Wrap `cuccaro_adder` as a `QuantumAdder`, declare its capabilities, and move input validation out of the raw adder. | Purva | 1 |
+| 5 | Wrap `gidney_adder` as a `QuantumAdder`, declare its capabilities, preserve the classical path, and move input validation out of the raw adder. | Purva | 1 |
+| 6 | Wrap `gidney_cq_venting_adder` as a `QuantumAdder` with CQ-only, dynamic-only, and `min_size` metadata, and move input validation out of the raw adder. | Purva | 1 |
+| 7 | Refactor [`fourier_adder`](https://github.com/eclipse-qrisp/Qrisp/pull/960) to the general signature: consolidate the static and dynamic versions, make it mode-agnostic, and bring its inputs in line with Cuccaro/Gidney. | Purva | 1, 2 |
+| 8 | Follow-up to [#960](https://github.com/eclipse-qrisp/Qrisp/pull/960): wrap Fourier as a `QuantumAdder`, declare its capabilities, move input validation out of the raw adder, and settle the `perform_QFT` handling ([unresolved question 1](#unresolved-questions)). | Purva | 1, 3, 7 |
+| 9 | Refactor `inpl_add` to accept a `QuantumAdder`, validate calls via `capabilities.supports(...)`, and choose a default ([unresolved question 3](#unresolved-questions)). | Purva | 1, 3, 4, 5, 6, 8 |
+| 10 | Propagate the `adder`/`inpl_adder` parameter through multiplication, Montgomery reduction, and Shor. | Purva | 9 |
+| 11 | Propagate the `adder` parameter through comparisons and shared arithmetic utilities. | Purva | 9 |
+| 12 | Remove the deprecated `qcla` adder and its helpers, then clean up the tests, public imports, and docs that still mention it. Deprecation was [#1028](https://github.com/eclipse-qrisp/Qrisp/pull/1028); removal is tracked in [#1029](https://github.com/eclipse-qrisp/Qrisp/issues/1029). | Purva | 9, 10, 11 |
+| 13 | Refactor [`remaud_adder`](https://github.com/eclipse-qrisp/Qrisp/pull/1001) to the general signature: `c_in`/`c_out`/`ctrl`, `@custom_control`, mode-agnostic, and unequal register sizes. | Diego | 1, 2 |
+| 14 | Refactor the [Thapliyal procedure](https://github.com/eclipse-qrisp/Qrisp/pull/714) into a public `thapliyal_adder` with the general signature, carry/control support, and both modes. | Bruno | 1, 2 |
+| 15 | Follow-up to [#1001](https://github.com/eclipse-qrisp/Qrisp/pull/1001): wrap Remaud as a `QuantumAdder`, declare its capabilities, and add classical-quantum support (native or via `amend`) with tests. | Purva | 1, 3, 13 |
+| 16 | Follow-up to [#714](https://github.com/eclipse-qrisp/Qrisp/pull/714): wrap Thapliyal as a `QuantumAdder`, declare its capabilities, and add the semi-classical classical-quantum path with tests. | Purva | 1, 3, 14 |
+| 17 | Update docs, changelog, and migration guide for `QuantumAdder`, `amend`, `verify`, and the new `inpl_add` behavior. | Purva | all |
+
+Notes:
+
+- PRs 13 and 14 can run in parallel with 2–12 once the core interface (PR 1) exists.
+- PRs 15 and 16 follow the corresponding refactor (13 and 14, respectively).
+- PR 9 can land before the Remaud and Thapliyal wrappers by choosing its default from the adders already wrapped; PRs 15 and 16 then extend the available set.
+- PRs 10 and 11 may be split further by subsystem if review becomes unwieldy; this does not change the public interface.
+- The Takahashi and DKRS adders from [Additional adders](#additional-adders) are follow-up/community contributions, not part of this RFC's required PR set.
