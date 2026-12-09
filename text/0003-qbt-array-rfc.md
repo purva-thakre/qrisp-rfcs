@@ -8,9 +8,19 @@
 ## Summary
 [summary]: #summary
 
-A `QuantumVariable` can run in two modes: static (normal Python) and dynamic (Jasp tracing). Its `.reg` and `.qs` attributes hold different types in each mode, and right now neither has a useful type hint. So mypy and pyright can't catch mistakes, and in-place list operations on `.reg` (like `pop` and `insert`) break under Jasp with a confusing error.
+A `QuantumVariable` works in two ways: normal Python (static mode) and Jasp tracing (dynamic mode). Depending on which mode it's in, its `.reg` and `.qs` attributes hold different things:
 
-This proposal has four steps:
+- **Static mode:** `.reg` is a plain list, and `.qs` is a `QuantumSession`.
+- **Dynamic mode:** `.reg` is a `DynamicQubitArray`, and `.qs` is a `TracingQuantumSession`.
+
+A type checker like mypy or pyright reads the code without running it. It expects each attribute to have one type that's true everywhere, and it uses that type to decide which operations are allowed. That's the mismatch: the mode isn't visible in the code. It depends on whether the code happens to run inside `make_jaspr`. So the same function, with the same input type, can work when called normally and crash when called inside `make_jaspr`. The checker has no way to tell which mode applies.
+
+Today's type annotations make this worse in two ways:
+
+- `.reg` is typed as `Any`, so the checker doesn't check it at all. In static mode that's harmless, but in dynamic mode a call like `qv.reg.pop(0)` passes the checker and then crashes, with an error message that's hard to understand.
+- `.qs` is typed as a union of both session types, so the checker only allows methods that exist on both. In static mode, perfectly fine code like `qv.qs.statevector()` gets flagged as an error. In dynamic mode, the same call fails with an `AttributeError` that doesn't explain why.
+
+As a result, type checkers miss real bugs in dynamic mode and flag correct code in static mode. This proposal has four steps:
 
 1. `ModeMixingError`: a clear error when static and dynamic code get mixed.
 2. Slicing and `+` instead of `pop`/`insert` on `.reg`.
