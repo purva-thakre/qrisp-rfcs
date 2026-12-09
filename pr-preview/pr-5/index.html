@@ -103,51 +103,57 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <li>Qrisp Issue: </li>
 </ul>
 <h2 id="summary">Summary</h2>
-<p>Qrisp's <code>QuantumVariable</code> has two modes: static (normal Python) and dynamic (Jasp tracing). Its <code>.reg</code> and <code>.qs</code> attributes hold different types depending on the active mode, and neither attribute has a type annotation today. As a result, mypy and pyright cannot catch bugs, and in-place list operations on <code>.reg</code> (such as <code>pop</code> and <code>insert</code>) break under Jasp without a clear error. This RFC proposes four incremental steps: a <code>ModeMixingError</code> for clear diagnostics, slicing-based register manipulation to replace <code>pop</code>/<code>insert</code>, a common <code>QubitArray</code> base class that unifies the register type, and typed stubs on the tracing session so static-only methods raise helpful errors instead of <code>AttributeError</code>.</p>
+<p>A <code>QuantumVariable</code> can run in two modes: static (normal Python) and dynamic (Jasp tracing). Its <code>.reg</code> and <code>.qs</code> attributes hold different types in each mode, and right now neither has a useful type hint. So mypy and pyright can't catch mistakes, and in-place list operations on <code>.reg</code> (like <code>pop</code> and <code>insert</code>) break under Jasp with a confusing error.</p>
+<p>This proposal has four steps:</p>
+<ol>
+<li><code>ModeMixingError</code>: a clear error when static and dynamic code get mixed.</li>
+<li>Slicing and <code>+</code> instead of <code>pop</code>/<code>insert</code> on <code>.reg</code>.</li>
+<li>A common <code>QubitArray</code> base class, so <code>.reg</code> has one type.</li>
+<li>Error stubs on <code>TracingQuantumSession</code>, so static-only methods fail with a helpful message instead of <code>AttributeError</code>.</li>
+</ol>
 <h2 id="motivation">Motivation</h2>
-<p>An algorithm that manipulates <code>.reg</code> in place (for example, a rotate-right in quantum backtracking) works in static mode but fails or raises a confusing error in Jasp. <code>.reg</code> is a <code>list[Qubit]</code> in static mode and a <code>DynamicQubitArray</code> in dynamic mode, and <code>DynamicQubitArray</code> does not provide <code>pop</code>, <code>insert</code>, or <code>append</code>. Neither <code>.reg</code> nor <code>.qs</code> has a type annotation, so a type checker cannot warn about this.</p>
-<p>This affects two groups of people:</p>
+<p>Take an algorithm that changes <code>.reg</code> in place, like the rotate-right in quantum backtracking. It works in static mode, but it fails in Jasp. That's because <code>.reg</code> is a <code>list[Qubit]</code> in static mode and a <code>DynamicQubitArray</code> in dynamic mode, and <code>DynamicQubitArray</code> has no <code>pop</code>, <code>insert</code>, or <code>append</code>. Since neither <code>.reg</code> nor <code>.qs</code> has a real type hint, no type checker warns you.</p>
+<p>This hits two groups:</p>
 <ol>
 <li>
-<p><strong>Algorithm authors</strong> who write code that needs to work in both modes. They discover the incompatibility at runtime, and the error message (<code>'DynamicQubitArray' object has no attribute 'pop'</code>) does not explain what went wrong or how to fix it.</p>
+<p><strong>Algorithm authors who want their code to run in both modes.</strong> They find the problem at runtime, and the error (<code>'DynamicQubitArray' object has no attribute 'pop'</code>) doesn't say what went wrong or how to fix it.</p>
 </li>
 <li>
-<p><strong>Anyone using a type checker.</strong> Today, <code>.reg</code> and <code>.qs</code> are effectively <code>Any</code>: mypy will not catch <code>qv.reg.pop(0)</code> in traced code, typos on session methods, or mode mixing. Making Qrisp type-safe is a stated goal, and these two attributes are the biggest gap.</p>
+<p><strong>Anyone using a type checker.</strong> Today <code>.reg</code> is effectively <code>Any</code>, so mypy won't catch <code>qv.reg.pop(0)</code> in traced code, typos, or mode mixing. Qrisp ships <code>py.typed</code>, and making it type safe is a stated goal. These two attributes are the biggest gap.</p>
 </li>
 </ol>
-<p>Jasp adoption is growing, more algorithms are being written to target both modes, and the fixes here are incremental: each step is useful on its own and does not require the others.</p>
+<p>More people are using Jasp, and more algorithms target both modes. Each step here is small and useful by itself, so progress doesn't depend on one big rewrite.</p>
 <h2 id="background-and-current-architecture">Background and current architecture</h2>
 <h3 id="quantumvariable-and-its-two-modes">QuantumVariable and its two modes</h3>
-<p>A <code>QuantumVariable</code> is a group of qubits that represents one value. Typed subclasses such as <code>QuantumFloat</code> add arithmetic. Every <code>QuantumVariable</code> exposes two key attributes:</p>
+<p>A <code>QuantumVariable</code> is a group of qubits that represents one value. Subclasses like <code>QuantumFloat</code> add arithmetic. Every <code>QuantumVariable</code> has two key attributes:</p>
 <ul>
-<li><strong><code>.reg</code></strong>: its qubit register</li>
+<li><strong><code>.reg</code></strong>: its qubits</li>
 <li><strong><code>.qs</code></strong>: its <code>QuantumSession</code>, the circuit it lives in</li>
 </ul>
-<p>In <strong>static mode</strong> (normal Python execution), <code>.reg</code> is a <code>list[Qubit]</code> and <code>.qs</code> is a <code>QuantumSession</code>. Every Python call immediately appends a gate to the circuit.</p>
-<p>In <strong>dynamic mode</strong> (Jasp tracing via <code>make_jaspr</code>), <code>.reg</code> is a <code>DynamicQubitArray</code> (a JAX tracer wrapper) and <code>.qs</code> is a <code>TracingQuantumSession</code>. The function runs once with placeholders, and the result is a Jaspr, a compiled representation that can be executed later with real-time feedback.</p>
-<p>The key point is that it is the same class, but the attributes hold different types. Most library code is written to work in both modes, but the type system cannot verify this.</p>
-<p>Today the class-level annotations look like this (from <code>quantum_variable.py</code>):</p>
+<p>In <strong>static mode</strong>, <code>.reg</code> is a <code>list[Qubit]</code> and <code>.qs</code> is a <code>QuantumSession</code>. Every Python call adds a gate to the circuit right away.</p>
+<p>In <strong>dynamic mode</strong> (Jasp, via <code>make_jaspr</code>), <code>.reg</code> is a <code>DynamicQubitArray</code> (a wrapper around a JAX tracer) and <code>.qs</code> is a <code>TracingQuantumSession</code>. The function runs once with placeholders and records every operation into a Jaspr, which can be run later with real-time feedback.</p>
+<p>So it's the same class, but the attributes hold different types. Most library code is meant to work in both modes, but nothing checks that it does.</p>
+<p>Today the annotations in <code>quantum_variable.py</code> look like this:</p>
 <div class="highlight"><pre><span></span><code><span class="n">reg</span><span class="p">:</span> <span class="n">Any</span>  <span class="c1"># pyright: ignore[reportExplicitAny, reportUninitializedInstanceVariable]</span>
 <span class="n">qs</span><span class="p">:</span> <span class="n">QuantumSession</span> <span class="o">|</span> <span class="n">TracingQuantumSession</span>
 </code></pre></div>
-<p>The <code>Any</code> on <code>.reg</code> is an explicit opt-out: it acknowledges the problem without solving it. The union on <code>.qs</code> is more accurate, but it creates friction: static-only methods such as <code>statevector()</code> are not available on the union unless the type is narrowed first.</p>
-<p>The union <code>list[Qubit] | DynamicQubitArray</code> describes the two possible runtime types of <code>.reg</code>; it is not the current annotation. The annotation is <code>Any</code>, which is exactly what hides the problem from type checkers.</p>
-<h3 id="how-mode-detection-works-today">How mode detection works today</h3>
-<p>The codebase currently uses two patterns to determine the active mode:</p>
+<p>The <code>Any</code> on <code>.reg</code> is a deliberate opt-out: it admits the problem but doesn't solve it. The union on <code>.qs</code> is more accurate, but static-only methods like <code>statevector()</code> show up as type errors unless you narrow the type first.</p>
+<h3 id="how-the-mode-is-checked-today">How the mode is checked today</h3>
+<p>The code uses two patterns:</p>
 <div class="highlight"><pre><span></span><code><span class="c1"># Pattern 1: check the register type</span>
 <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">reg</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
     <span class="k">return</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">reg</span><span class="p">)</span>       <span class="c1"># static</span>
 <span class="k">else</span><span class="p">:</span>
     <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">size</span>       <span class="c1"># dynamic</span>
 
-<span class="c1"># Pattern 2: check the JAX tracing context directly</span>
+<span class="c1"># Pattern 2: check whether JAX is tracing</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">qrisp.jasp</span><span class="w"> </span><span class="kn">import</span> <span class="n">check_for_tracing_mode</span>
 <span class="k">if</span> <span class="n">check_for_tracing_mode</span><span class="p">():</span>
     <span class="o">...</span>  <span class="c1"># dynamic path</span>
 </code></pre></div>
-<p><code>check_for_tracing_mode()</code> inspects <code>jax._src.core.trace_ctx</code> to check whether JAX is currently tracing. It does not look at the variable at all. It is used in 30+ call sites, including <code>QuantumVariable.__init__</code>, <code>extend</code>, <code>delete</code>, and many environment files. The <code>isinstance(self.reg, list)</code> check appears in the <code>size</code> property, <code>__iter__</code>, and throughout the quantum type subclasses. <code>.reg</code> is annotated as <code>Any</code> (a deliberate escape hatch) and <code>.qs</code> as <code>QuantumSession | TracingQuantumSession</code>. Because <code>.reg</code> is <code>Any</code>, mypy does not flag <em>anything</em>: <code>qv.reg.pop(0)</code> in traced code, typos, or mode mixing. And because <code>.qs</code> is a union, static-only methods such as <code>statevector()</code> appear as type errors unless the type is narrowed with <code>isinstance</code>.</p>
-<h3 id="in-place-register-mutations">In-place register mutations</h3>
-<p>Several algorithms modify <code>.reg</code> in place using list operations:</p>
+<p><code>check_for_tracing_mode()</code> looks at <code>jax._src.core.trace_ctx</code>. It doesn't look at the variable at all. It's used in 30+ places, including <code>QuantumVariable.__init__</code>, <code>extend</code>, <code>delete</code>, and many environment files. The <code>isinstance(self.reg, list)</code> check shows up in <code>size</code>, <code>__iter__</code>, and across the quantum type subclasses.</p>
+<h3 id="in-place-changes-to-reg">In-place changes to <code>.reg</code></h3>
+<p>Several algorithms change <code>.reg</code> in place with list operations:</p>
 <div class="highlight"><pre><span></span><code><span class="c1"># quantum backtracking: rotate right (backtracking_tree.py:737)</span>
 <span class="bp">self</span><span class="o">.</span><span class="n">h</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">insert</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">h</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span>
 
@@ -166,25 +172,25 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <span class="c1"># QuantumVariable.reduce (quantum_variable.py:897)</span>
 <span class="bp">self</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">j</span><span class="p">)</span>
 </code></pre></div>
-<p>None of this works in Jasp because <code>DynamicQubitArray</code> does not expose <code>pop</code>, <code>insert</code>, or <code>append</code>. These algorithms cannot be traced today and remain limited to static mode.</p>
-<p>The dynamic branch of <code>QuantumVariable.extend</code> already avoids in-place mutation by using concatenation (<code>self.reg + insertion_qubits</code>). The required pattern already exists in one place and only needs to be applied everywhere.</p>
-<h3 id="the-annotating-the-union-approach-does-not-work">The annotating-the-union approach does not work</h3>
-<p>Annotating <code>.reg</code> as <code>list[Qubit] | DynamicQubitArray</code> does not solve the problem. With a union type, the type checker only allows operations that are valid on <em>both</em> branches. <code>qv.reg[0]</code> is fine, but <code>qv.reg.append(x)</code> becomes a type error everywhere, including in code that only runs in static mode. Every list operation would need an <code>isinstance</code> guard, even in code paths that are already guaranteed to be static.</p>
+<p>None of this works in Jasp. Nothing in these algorithms really needs static mode, so they could support Jasp if they didn't use <code>pop</code>/<code>insert</code>.</p>
+<p>The dynamic branch of <code>QuantumVariable.extend</code> already avoids in-place changes: it uses <code>self.reg + insertion_qubits</code>. So the needed pattern already exists in one place.</p>
+<h3 id="why-annotating-the-union-doesnt-work">Why annotating the union doesn't work</h3>
+<p>One option is to annotate <code>.reg</code> as <code>list[Qubit] | DynamicQubitArray</code>. But with a union, the type checker only allows operations that work on <em>both</em> types. <code>qv.reg[0]</code> is fine, but <code>qv.reg.append(x)</code> becomes a type error everywhere, even in code that only ever runs in static mode. Every list operation would need an <code>isinstance</code> check.</p>
 <h2 id="proposed-design">Proposed design</h2>
-<p>The proposal has four steps. Each one is useful on its own, though step 3 is the core typing change. They can be implemented and merged in any order.</p>
-<h3 id="step-1-modemixingerror-a-clear-error-when-modes-are-crossed">Step 1: <code>ModeMixingError</code>, a clear error when modes are crossed</h3>
-<p><code>ModeMixingError</code> is raised when a static <code>QuantumVariable</code> is used inside a traced function, or a dynamic one is used outside.</p>
+<p>There are four steps. Steps 1, 2 and 4 are useful by themselves and can land in any order. Step 3 is the core typing change, and it needs Step 2 first. Until the <code>pop</code>/<code>insert</code> code is gone, switching static registers to tuples would break it.</p>
+<h3 id="step-1-modemixingerror">Step 1: <code>ModeMixingError</code></h3>
+<p><code>ModeMixingError</code> is raised when a static <code>QuantumVariable</code> is used inside a traced function, or a dynamic one is used outside it (for example, after it leaked out through a global).</p>
 <div class="highlight"><pre><span></span><code><span class="k">class</span><span class="w"> </span><span class="nc">ModeMixingError</span><span class="p">(</span><span class="ne">Exception</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">&quot;&quot;&quot;A QuantumVariable was used in a mode it does not belong to.&quot;&quot;&quot;</span>
 </code></pre></div>
-<p>Mixing modes currently either silently does the wrong thing or raises a cryptic error. With this check, the mode becomes a property of the <em>code region</em>, not the object: inside <code>make_jaspr</code>, every <code>QuantumVariable</code> created there is guaranteed to be dynamic.</p>
+<p>Today, mixing modes either silently does the wrong thing or gives a cryptic error. With this check, the mode belongs to the <em>code region</em>, not the object: inside <code>make_jaspr</code>, every <code>QuantumVariable</code> is guaranteed to be dynamic.</p>
 <p><strong>Example:</strong></p>
-<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">qrisp</span><span class="w"> </span><span class="kn">import</span> <span class="n">QuantumVariable</span><span class="p">,</span> <span class="n">make_jaspr</span>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">qrisp</span><span class="w"> </span><span class="kn">import</span> <span class="n">QuantumVariable</span><span class="p">,</span> <span class="n">h</span><span class="p">,</span> <span class="n">make_jaspr</span>
 
 <span class="n">qv</span> <span class="o">=</span> <span class="n">QuantumVariable</span><span class="p">(</span><span class="mi">3</span><span class="p">)</span>  <span class="c1"># static, created outside make_jaspr</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
-    <span class="n">h</span><span class="p">(</span><span class="n">qv</span><span class="p">)</span>  <span class="c1"># qv is static, but the code is in tracing mode</span>
+    <span class="n">h</span><span class="p">(</span><span class="n">qv</span><span class="p">)</span>  <span class="c1"># qv is static, but the code is being traced</span>
 
 <span class="n">make_jaspr</span><span class="p">(</span><span class="n">main</span><span class="p">)()</span>
 
@@ -193,24 +199,23 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <span class="c1">#   &quot;A static QuantumVariable was used inside a traced function.</span>
 <span class="c1">#    Create the variable inside the function passed to make_jaspr.&quot;</span>
 </code></pre></div>
-<p>Where to place the check is an open question: at gate application time, at qubit indexing time, or both. Gate application catches more cases; qubit indexing catches them earlier. The two options can coexist.</p>
+<p>Where the check runs is still open (see Unresolved questions).</p>
 <h3 id="step-2-slicing-instead-of-popinsert">Step 2: Slicing instead of <code>pop</code>/<code>insert</code></h3>
-<p>This step replaces in-place register mutations (<code>pop</code>, <code>insert</code>, <code>append</code>) with slicing and concatenation (<code>+</code>), which work in both modes.</p>
-<p><code>DynamicQubitArray</code> already supports <code>+</code> with lists on both sides and slicing, so the same expression works whether <code>.reg</code> is a <code>list</code> or a <code>DynamicQubitArray</code>. This unblocks several algorithms for Jasp tracing.</p>
-<p><strong>Example: before and after:</strong></p>
+<p>This step replaces in-place changes (<code>pop</code>, <code>insert</code>, <code>append</code>) with slicing and <code>+</code>. <code>DynamicQubitArray</code> already supports slicing and <code>+</code> with a list on either side, so the same code works in both modes. This makes the algorithms above traceable with Jasp.</p>
+<p><strong>Before and after:</strong></p>
 <div class="highlight"><pre><span></span><code><span class="c1"># ROTATE RIGHT</span>
 <span class="c1"># Before (static only):</span>
 <span class="bp">self</span><span class="o">.</span><span class="n">h</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">insert</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">h</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span>
 <span class="c1"># After (both modes):</span>
-<span class="n">reg</span><span class="p">,</span> <span class="n">n</span> <span class="o">=</span> <span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="p">,</span> <span class="n">qv</span><span class="o">.</span><span class="n">size</span>
-<span class="n">qv</span><span class="o">.</span><span class="n">reg</span> <span class="o">=</span> <span class="n">reg</span><span class="p">[</span><span class="n">n</span> <span class="o">-</span> <span class="mi">1</span><span class="p">:]</span> <span class="o">+</span> <span class="n">reg</span><span class="p">[:</span><span class="n">n</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span>
+<span class="n">reg</span><span class="p">,</span> <span class="n">n</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">h</span><span class="o">.</span><span class="n">reg</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">h</span><span class="o">.</span><span class="n">size</span>
+<span class="bp">self</span><span class="o">.</span><span class="n">h</span><span class="o">.</span><span class="n">reg</span> <span class="o">=</span> <span class="n">reg</span><span class="p">[</span><span class="n">n</span> <span class="o">-</span> <span class="mi">1</span><span class="p">:]</span> <span class="o">+</span> <span class="n">reg</span><span class="p">[:</span><span class="n">n</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span>
 
 <span class="c1"># ROTATE LEFT</span>
 <span class="c1"># Before (static only):</span>
 <span class="bp">self</span><span class="o">.</span><span class="n">h</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">h</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="mi">0</span><span class="p">))</span>
 <span class="c1"># After (both modes):</span>
-<span class="n">reg</span> <span class="o">=</span> <span class="n">qv</span><span class="o">.</span><span class="n">reg</span>
-<span class="n">qv</span><span class="o">.</span><span class="n">reg</span> <span class="o">=</span> <span class="n">reg</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span> <span class="o">+</span> <span class="n">reg</span><span class="p">[:</span><span class="mi">1</span><span class="p">]</span>
+<span class="n">reg</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">h</span><span class="o">.</span><span class="n">reg</span>
+<span class="bp">self</span><span class="o">.</span><span class="n">h</span><span class="o">.</span><span class="n">reg</span> <span class="o">=</span> <span class="n">reg</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span> <span class="o">+</span> <span class="n">reg</span><span class="p">[:</span><span class="mi">1</span><span class="p">]</span>
 
 <span class="c1"># TRANSFER LSB (modular multiplication)</span>
 <span class="c1"># Before (static only):</span>
@@ -218,21 +223,21 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <span class="o">...</span>
 <span class="n">to_qv</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">insert</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">to_qv</span><span class="p">),</span> <span class="n">lsb</span><span class="p">)</span>
 <span class="c1"># After (both modes):</span>
-<span class="n">lsb</span> <span class="o">=</span> <span class="n">a</span><span class="o">.</span><span class="n">reg</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-<span class="n">a</span><span class="o">.</span><span class="n">reg</span> <span class="o">=</span> <span class="n">a</span><span class="o">.</span><span class="n">reg</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>
-<span class="n">b</span><span class="o">.</span><span class="n">reg</span> <span class="o">=</span> <span class="n">b</span><span class="o">.</span><span class="n">reg</span> <span class="o">+</span> <span class="p">[</span><span class="n">lsb</span><span class="p">]</span>
+<span class="n">lsb</span> <span class="o">=</span> <span class="n">from_qv</span><span class="o">.</span><span class="n">reg</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+<span class="n">from_qv</span><span class="o">.</span><span class="n">reg</span> <span class="o">=</span> <span class="n">from_qv</span><span class="o">.</span><span class="n">reg</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>
+<span class="n">to_qv</span><span class="o">.</span><span class="n">reg</span> <span class="o">=</span> <span class="n">to_qv</span><span class="o">.</span><span class="n">reg</span> <span class="o">+</span> <span class="p">[</span><span class="n">lsb</span><span class="p">]</span>
 
 <span class="c1"># EXTRACT CARRY (adders)</span>
 <span class="c1"># Before (static only):</span>
 <span class="n">cout</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
 <span class="c1"># After (both modes):</span>
-<span class="n">cout</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">reg</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
-<span class="n">c</span><span class="o">.</span><span class="n">reg</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">reg</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+<span class="n">n</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">size</span>
+<span class="n">cout</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">reg</span><span class="p">[</span><span class="n">n</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span>
+<span class="n">c</span><span class="o">.</span><span class="n">reg</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">reg</span><span class="p">[:</span><span class="n">n</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span>
 </code></pre></div>
-<p>The dynamic branch of <code>QuantumVariable.extend()</code> already uses this style, so the static branch can use the same approach.</p>
-<p><strong>Note:</strong> this step changes <code>.reg</code> from a mutation to a reassignment. Code that holds a reference to the old list will not see the update. In practice, the affected algorithms all access <code>.reg</code> through <code>self</code>, so this is not an issue for internal code. External code that does <code>my_list = qv.reg; qv.reg = ...</code> will need to re-read <code>.reg</code>, but the old pattern (<code>my_list = qv.reg; qv.reg.pop(...)</code>) was already fragile in the same way.</p>
-<h3 id="step-3-qubitarray-a-common-base-class-for-registers">Step 3: <code>QubitArray</code>, a common base class for registers</h3>
-<p>This step introduces a <code>QubitArray</code> abstract base class that captures what both register types support: <code>.size</code>, indexing (<code>__getitem__</code>), slicing, and <code>+</code>. Static registers become <code>StaticQubitArray</code> (based on <code>tuple</code>, immutable), and dynamic registers stay as <code>DynamicQubitArray</code>. <code>.reg</code> is then annotated as <code>QubitArray</code>.</p>
+<p><strong>Note:</strong> this turns an in-place change into a reassignment. Code that holds on to the old list won't see the update. Internally that's fine: the affected algorithms all go through <code>self</code>. External code like <code>my_list = qv.reg; qv.reg = ...</code> has to read <code>.reg</code> again. But the old pattern (<code>my_list = qv.reg; qv.reg.pop(...)</code>) was already fragile in the same way.</p>
+<h3 id="step-3-qubitarray-one-type-for-reg">Step 3: <code>QubitArray</code>, one type for <code>.reg</code></h3>
+<p>This step adds an abstract base class <code>QubitArray</code> with what both register types support: <code>.size</code>, indexing, slicing, and <code>+</code>. Static registers become <code>StaticQubitArray</code> (based on <code>tuple</code>, so it can't be changed in place). Dynamic registers stay <code>DynamicQubitArray</code>. Then <code>.reg</code> is annotated as <code>QubitArray</code>.</p>
 <pre class="mermaid">graph TD
     QV["QuantumVariable.reg"]
     QA["QubitArray"]
@@ -241,18 +246,19 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
     QV -->|declared as| QA
     QA --> SQA
     QA --> DQA</pre>
-<p>This is the key step. With <code>.reg: QubitArray</code>, a type checker knows exactly which operations are valid in mode-agnostic code. No <code>isinstance</code> guards are needed: if an operation exists on <code>QubitArray</code>, it works in both modes. And <code>qv.reg.pop(0)</code> becomes a type error, which is correct because it does not work in dynamic mode.</p>
-<p><strong>The interface looks like this:</strong></p>
-<div class="highlight"><pre><span></span><code><span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">size</span>        <span class="c1"># ok in both modes: returns int (or tracer)</span>
+<p>This is the key step. With <code>.reg: QubitArray</code>, the type checker knows which operations work in mode-agnostic code. If it's on <code>QubitArray</code>, it works in both modes, so no <code>isinstance</code> checks are needed. And <code>qv.reg.pop(0)</code> becomes a type error, which is right, because it fails in dynamic mode.</p>
+<div class="highlight"><pre><span></span><code><span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">size</span>        <span class="c1"># ok in both modes: int (or tracer)</span>
 <span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>         <span class="c1"># ok in both modes: slicing</span>
+<span class="n">qv</span><span class="o">.</span><span class="n">reg</span> <span class="o">+</span> <span class="p">[</span><span class="n">q</span><span class="p">]</span>       <span class="c1"># ok in both modes</span>
 <span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>      <span class="c1"># type error: not on QubitArray</span>
-<span class="nb">len</span><span class="p">(</span><span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="p">)</span>        <span class="c1"># type error: DynamicQubitArray has a tracer size, not an int</span>
+<span class="nb">len</span><span class="p">(</span><span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="p">)</span>        <span class="c1"># type error: dynamic size is a tracer, not an int</span>
 </code></pre></div>
-<p><strong>Using <code>tuple</code> for static registers:</strong> The purpose of Step 2 is to stop mutating <code>.reg</code> in place. A tuple enforces that at the type level: <code>StaticQubitArray</code> is immutable, like <code>DynamicQubitArray</code>. The register is reassigned as a whole, never mutated.</p>
-<p><strong><code>len()</code> and iteration are excluded:</strong> <code>DynamicQubitArray.size</code> is a JAX tracer, not an <code>int</code>. Python's <code>__len__</code> must return an <code>int</code>, so <code>len()</code> cannot be part of the common interface. Iterating over a dynamic register also does not make sense when the size is not known statically. Code that needs <code>len(qv.reg)</code> is inherently static-only. Truthiness works the same way: <code>bool(qv.reg)</code> falls back to <code>__len__</code>, so <code>if qv.reg:</code> is also static-only and raises on a dynamic register.</p>
+<p><strong>Why a tuple:</strong> Step 2 stops in-place changes to <code>.reg</code>. A tuple enforces that: <code>StaticQubitArray</code> can't be changed, just like <code>DynamicQubitArray</code>. The register is replaced as a whole.</p>
+<p><strong><code>+</code> must accept lists:</strong> A plain <code>tuple + list</code> raises <code>TypeError</code> in Python. <code>StaticQubitArray</code> needs its own <code>__add__</code> and <code>__radd__</code> that accept lists on either side and return a <code>StaticQubitArray</code>, so code like <code>to_qv.reg + [lsb]</code> keeps working.</p>
+<p><strong>No <code>len()</code> or iteration:</strong> <code>DynamicQubitArray.size</code> is a tracer, and <code>__len__</code> must return an <code>int</code>, so <code>len()</code> can't be in the shared interface. Looping over a register whose size isn't known yet doesn't make sense either. Code that needs <code>len(qv.reg)</code> is static-only. Truthiness follows the same rule: <code>QubitArray</code> should define a <code>__bool__</code> that raises on dynamic registers, so <code>if qv.reg:</code> is static-only.</p>
+<p><strong>What this costs static-only code:</strong> in code that is known to be static, <code>len(qv.reg)</code> or a <code>for</code> loop over <code>qv.reg</code> will also be flagged. It can be narrowed with <code>isinstance(qv.reg, StaticQubitArray)</code>, or <code>qv.size</code> can be used instead. That's the same friction as the union approach, but here it's on purpose: the default is "works in both modes", and static-only code has to say so.</p>
 <h3 id="step-4-typed-stubs-on-tracingquantumsession">Step 4: Typed stubs on <code>TracingQuantumSession</code></h3>
-<p>For methods that only make sense in static mode, such as <code>statevector()</code>, <code>compile()</code>, and <code>depth()</code>, <code>TracingQuantumSession</code> gets explicit stubs that raise a clear error.</p>
-<p><strong>Example: before and after:</strong></p>
+<p>Some session methods only make sense in static mode, like <code>statevector()</code>, <code>compile()</code>, and <code>depth()</code>. This step adds stubs for them on <code>TracingQuantumSession</code> that raise a clear error.</p>
 <div class="highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
     <span class="n">qv</span> <span class="o">=</span> <span class="n">QuantumFloat</span><span class="p">(</span><span class="mi">3</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">qv</span><span class="o">.</span><span class="n">qs</span><span class="o">.</span><span class="n">statevector</span><span class="p">()</span>
@@ -265,64 +271,81 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <span class="c1">#   StaticModeOnlyError: &quot;statevector() is only available in static mode.</span>
 <span class="c1">#   This code is running inside make_jaspr().&quot;</span>
 </code></pre></div>
-<p><code>AttributeError</code> does not explain why the method is missing. A typed stub means (a) mypy knows the method exists and can check the call signature, and (b) the runtime error explains what is happening.</p>
-<p>After this step, <code>.qs</code> can be typed as <code>QuantumSession</code> unconditionally (since <code>TracingQuantumSession</code> inherits from <code>QuantumSession</code> and now has all the same methods), and <code>qv.qs.statevector()</code> type-checks in both modes; it only raises at runtime in the wrong one.</p>
+<p><code>AttributeError</code> doesn't explain why the method is missing. With a stub, (a) mypy knows the method exists and can check how it's called, and (b) the error explains what's going on. Since tracing runs the Python code, the error shows up during <code>make_jaspr</code>, not later.</p>
+<p>Once <code>TracingQuantumSession</code> has every method of <code>QuantumSession</code>, it can become a subclass of <code>QuantumSession</code> (or both can share a base class). Then <code>.qs</code> can be typed as <code>QuantumSession</code>. <code>qv.qs.statevector()</code> type-checks in both modes, and it only raises at runtime in the wrong one.</p>
+<h2 id="drawbacks">Drawbacks</h2>
+<ul>
+<li>Step 3 changes the type of <code>.reg</code>, which is a breaking change for code that treats it as a <code>list</code>.</li>
+<li>Static-only code that uses <code>len()</code> or loops over <code>qv.reg</code> needs a narrowing check or has to use <code>qv.size</code> instead.</li>
+<li>Step 4 makes <code>hasattr(qs, "statevector")</code> return <code>True</code> in tracing mode. Code that used <code>hasattr</code> to detect the mode will need to change.</li>
+</ul>
 <h2 id="unresolved-questions">Unresolved questions</h2>
 <ul>
 <li>
-<p><strong>Where should the mode check (Step 1) run?</strong> At gate application, at qubit indexing, or at <code>QuantumVariable</code> construction? Gate application is the most general checkpoint, but qubit indexing catches the problem earlier. Both options can coexist.</p>
+<p><strong>Where should the mode check (Step 1) run?</strong> At gate application, at qubit indexing, or when a <code>QuantumVariable</code> is created? Gate application catches the most cases, and qubit indexing catches them earlier. Both can coexist.</p>
 </li>
 <li>
-<p><strong>What happens to <code>QuantumVariable.reduce</code> and <code>QuantumVariable.extend</code>?</strong> These methods change the register size and may need special handling under the new typing. <code>extend</code> already has a dynamic branch; <code>reduce</code> may need one.</p>
+<p><strong>What happens to <code>QuantumVariable.reduce</code> and <code>QuantumVariable.extend</code>?</strong> Both change the register size. <code>extend</code> already has a dynamic branch, and <code>reduce</code> may need one.</p>
 </li>
 <li>
-<p><strong>Should <code>.reg</code> stay public?</strong> Individual qubits are also accessible via <code>qv[i]</code> and <code>qv[a:b]</code>. If <code>.reg</code> were made internal (<code>._reg</code>), the public interface would be purely through <code>__getitem__</code> / <code>__setitem__</code>, and the typing story would simplify. But <code>.reg</code> is used in a lot of existing code, both internal and user-facing.</p>
+<p><strong>Is reassigning <code>.reg</code> safe for session bookkeeping?</strong> Step 2 relies on <code>qv.reg = ...</code>. The session should still track qubit ownership correctly when a qubit moves from one variable to another.</p>
 </li>
 <li>
-<p><strong>Are there other structural blockers for type safety?</strong> The <code>.reg</code> / <code>.qs</code> split is the largest one, but other attributes or functions may have similar dual-type patterns that should be addressed in the same sweep.</p>
+<p><strong>Does <code>DynamicQubitArray</code> support negative indices and slices?</strong> The examples above use <code>n</code> to be safe. If negative indices work, rotate right could just be <code>reg[-1:] + reg[:-1]</code>.</p>
 </li>
 <li>
-<p><strong>What about <code>isinstance(qv.reg, list)</code> in user code?</strong> After Step 3, <code>qv.reg</code> is never a <code>list</code>: it is either a <code>StaticQubitArray</code> or a <code>DynamicQubitArray</code>. Code that does <code>isinstance(qv.reg, list)</code> will get <code>False</code> in both modes. A migration path is needed, either <code>isinstance(qv.reg, StaticQubitArray)</code> or a helper such as <code>qv.is_static</code>.</p>
+<p><strong>Should <code>.reg</code> stay public?</strong> Qubits are also reachable through <code>qv[i]</code> and <code>qv[a:b]</code>. If <code>.reg</code> became <code>._reg</code>, the public interface would go through <code>__getitem__</code> / <code>__setitem__</code>, and typing would get simpler. But a lot of internal and user code uses <code>.reg</code>.</p>
+</li>
+<li>
+<p><strong>How should <code>TracingQuantumSession</code> relate to <code>QuantumSession</code>?</strong> Subclass, shared base class, or <code>Protocol</code>? This decides how <code>.qs</code> gets typed after Step 4.</p>
+</li>
+<li>
+<p><strong>Are there other structural blockers for type safety?</strong> <code>.reg</code> / <code>.qs</code> is the biggest one, but other attributes or functions may have the same two-type pattern and should be handled in the same sweep.</p>
+</li>
+<li>
+<p><strong>What about <code>isinstance(qv.reg, list)</code> in user code?</strong> After Step 3 it's <code>False</code> in both modes. A migration path is needed: <code>isinstance(qv.reg, StaticQubitArray)</code> or a helper like <code>qv.is_static</code>.</p>
 </li>
 </ul>
 <h2 id="future-possibilities">Future possibilities</h2>
 <ul>
 <li>
-<p><strong>Full <code>py.typed</code> compliance.</strong> Once <code>.reg</code> and <code>.qs</code> are typed, the next step is annotating the rest of the public API: gate functions, the <code>QuantumCircuit</code> subclasses, and the compilation pipeline. This RFC is a prerequisite for that work.</p>
+<p><strong>Full <code>py.typed</code> compliance.</strong> Once <code>.reg</code> and <code>.qs</code> are typed, the rest of the public API can follow: gate functions, the <code>QuantumCircuit</code> subclasses, and the compilation pipeline. This RFC comes first.</p>
 </li>
 <li>
-<p><strong>Generic <code>QuantumVariable[Mode]</code>.</strong> A more ambitious approach parameterizes <code>QuantumVariable</code> by its mode: <code>QuantumVariable[Static]</code> vs <code>QuantumVariable[Dynamic]</code>. This would let functions declare which mode they support at the type level. It is significantly more complex and probably not worth it unless the mode-agnostic pattern proves too limiting.</p>
+<p><strong>Generic <code>QuantumVariable[Mode]</code>.</strong> <code>QuantumVariable</code> could be parameterized by mode (<code>QuantumVariable[Static]</code> vs <code>QuantumVariable[Dynamic]</code>), so functions can declare which mode they support. It's a lot more complex, and probably only worth it if the mode-agnostic approach turns out too limiting.</p>
 </li>
 <li>
-<p><strong>Protocol-based typing.</strong> Instead of a <code>QubitArray</code> ABC, the register interface could be defined as a <code>typing.Protocol</code>. This avoids inheritance and works with structural subtyping, which is more Pythonic. The downside is that protocols are harder to discover: a base class shows up in <code>help()</code> and IDE class hierarchies.</p>
+<p><strong>Protocol instead of a base class.</strong> <code>QubitArray</code> could be a <code>typing.Protocol</code> instead of an ABC. That avoids inheritance and uses structural typing, which is more Pythonic. The downside: protocols are harder to discover, while a base class shows up in <code>help()</code> and in IDE class trees.</p>
 </li>
 <li>
-<p><strong>Linting for mode-specific code.</strong> A custom mypy/pyright plugin could detect <code>isinstance(qv.reg, list)</code> patterns and suggest the new idiom, or flag code that uses <code>list</code>-only operations without a mode guard.</p>
+<p><strong>Linting.</strong> A mypy/pyright plugin could spot <code>isinstance(qv.reg, list)</code> and suggest the new pattern, or flag list-only operations without a mode check.</p>
 </li>
 <li>
-<p><strong>Qubit-level type safety.</strong> <code>Qubit</code> itself has a similar static/dynamic split. A <code>TypedQubit</code> or parameterized <code>Qubit[Mode]</code> could extend the same pattern to individual qubits.</p>
+<p><strong>Typing single qubits.</strong> <code>Qubit</code> has the same static/dynamic split. A <code>Qubit[Mode]</code> could extend the same idea to single qubits.</p>
 </li>
 </ul>
 <h2 id="public-api-impact">Public API impact</h2>
 <h3 id="additions">Additions</h3>
 <ul>
-<li><code>ModeMixingError</code> is the new exception raised when a <code>QuantumVariable</code> is used in the wrong mode.</li>
-<li><code>QubitArray</code> is the new abstract base class for qubit registers, with <code>.size</code>, <code>__getitem__</code>, and <code>__add__</code>.</li>
-<li><code>StaticQubitArray</code> is the new class for static-mode registers, based on <code>tuple</code>. It replaces <code>list[Qubit]</code>.</li>
-<li>Error stubs are added on <code>TracingQuantumSession</code> for static-only methods (<code>statevector</code>, <code>compile</code>, <code>depth</code>, etc.).</li>
+<li><code>ModeMixingError</code>: raised when a <code>QuantumVariable</code> is used in the wrong mode.</li>
+<li><code>StaticModeOnlyError</code>: raised when a static-only session method is called while tracing.</li>
+<li><code>QubitArray</code>: abstract base class for registers, with <code>.size</code>, <code>__getitem__</code>, and <code>__add__</code>.</li>
+<li><code>StaticQubitArray</code>: the static register, based on <code>tuple</code>. Replaces <code>list[Qubit]</code>.</li>
+<li>Error stubs on <code>TracingQuantumSession</code> for static-only methods (<code>statevector</code>, <code>compile</code>, <code>depth</code>, etc.).</li>
 </ul>
 <h3 id="breaking-changes">Breaking changes</h3>
 <ul>
-<li><strong><code>qv.reg</code> is no longer a <code>list</code>.</strong> In static mode it becomes a <code>StaticQubitArray</code> (tuple-like). Code that calls <code>.pop()</code>, <code>.insert()</code>, or <code>.append()</code> on <code>qv.reg</code> will break. <strong>Migration:</strong> use slicing and <code>+</code> as shown in Step 2.</li>
-<li><strong><code>isinstance(qv.reg, list)</code> returns <code>False</code>.</strong> Code that checks the mode this way must switch to <code>isinstance(qv.reg, StaticQubitArray)</code> or use <code>check_for_tracing_mode()</code>.</li>
-<li><strong><code>if qv.reg:</code> is static-only.</strong> Truthiness falls back to <code>__len__</code>, so it raises on a dynamic register instead of returning <code>True</code>. Use an explicit check such as <code>qv.reg.size &gt; 0</code>, or branch on <code>check_for_tracing_mode()</code> where the mode matters.</li>
-<li><strong><code>some_list += qv.reg</code> is no longer type-safe.</strong> A tuple-based <code>StaticQubitArray</code> is still iterable at runtime, so this may appear to work in static mode, but iteration is not part of the <code>QubitArray</code> interface and type checkers will flag it. Use <code>some_list.extend(qv.reg)</code> or <code>list(qv.reg)</code> explicitly if that is the intended behavior.</li>
+<li><strong><code>qv.reg</code> is no longer a <code>list</code>.</strong> In static mode it's a <code>StaticQubitArray</code>. Calling <code>.pop()</code>, <code>.insert()</code>, or <code>.append()</code> on it breaks. <strong>Migration:</strong> use slicing and <code>+</code> as in Step 2.</li>
+<li><strong><code>isinstance(qv.reg, list)</code> returns <code>False</code>.</strong> Switch to <code>isinstance(qv.reg, StaticQubitArray)</code> or <code>check_for_tracing_mode()</code>.</li>
+<li><strong><code>if qv.reg:</code> is static-only.</strong> It raises on a dynamic register instead of returning <code>True</code>. Use <code>qv.reg.size &gt; 0</code>, or branch on <code>check_for_tracing_mode()</code>.</li>
+<li><strong><code>some_list += qv.reg</code> is no longer type-safe.</strong> It still works at runtime in static mode, since a tuple is iterable. But iteration isn't part of <code>QubitArray</code>, so type checkers will flag it. Use <code>some_list.extend(qv.reg)</code> or <code>list(qv.reg)</code> if that's the intent.</li>
 </ul>
 <h3 id="backwards-compatibility">Backwards compatibility</h3>
-<p>Steps 1, 2, and 4 are non-breaking. Step 3 (the <code>QubitArray</code> change) is the only one that changes the type of <code>.reg</code>. It can be rolled out with a deprecation period:</p>
+<p>Steps 1, 2 and 4 don't break correct code. Step 1 does turn some silent mode mixing into an error, which is the point. Step 4 changes an <code>AttributeError</code> into a <code>StaticModeOnlyError</code> and changes what <code>hasattr</code> returns (see Drawbacks).</p>
+<p>Step 3 is the only step that changes the type of <code>.reg</code>. It can be rolled out with a deprecation period:</p>
 <ol>
-<li>First, add <code>QubitArray</code> and <code>StaticQubitArray</code> but keep <code>.reg</code> as a <code>list</code>.</li>
-<li>Add deprecation warnings on <code>.reg.pop()</code>, <code>.reg.insert()</code>, <code>.reg.append()</code>.</li>
+<li>Add <code>QubitArray</code> and <code>StaticQubitArray</code>, but keep <code>.reg</code> as a <code>list</code>.</li>
+<li>Add deprecation warnings on <code>.reg.pop()</code>, <code>.reg.insert()</code>, and <code>.reg.append()</code>.</li>
 <li>In the next minor release, switch <code>.reg</code> to <code>StaticQubitArray</code>.</li>
 </ol>
-<p>Alternatively, since in-place mutation of <code>.reg</code> was never part of the documented API, the change could be made directly with a changelog entry.</p>
+<p>Alternatively, since changing <code>.reg</code> in place was never documented, the change could be made directly with a changelog entry.</p>
