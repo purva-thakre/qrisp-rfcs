@@ -103,8 +103,18 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <li>Qrisp Issue: </li>
 </ul>
 <h2 id="summary">Summary</h2>
-<p>A <code>QuantumVariable</code> can run in two modes: static (normal Python) and dynamic (Jasp tracing). Its <code>.reg</code> and <code>.qs</code> attributes hold different types in each mode, and right now neither has a useful type hint. So mypy and pyright can't catch mistakes, and in-place list operations on <code>.reg</code> (like <code>pop</code> and <code>insert</code>) break under Jasp with a confusing error.</p>
-<p>This proposal has four steps:</p>
+<p>A <code>QuantumVariable</code> works in two ways: normal Python (static mode) and Jasp tracing (dynamic mode). Depending on which mode it's in, its <code>.reg</code> and <code>.qs</code> attributes hold different things:</p>
+<ul>
+<li><strong>Static mode:</strong> <code>.reg</code> is a plain list, and <code>.qs</code> is a <code>QuantumSession</code>.</li>
+<li><strong>Dynamic mode:</strong> <code>.reg</code> is a <code>DynamicQubitArray</code>, and <code>.qs</code> is a <code>TracingQuantumSession</code>.</li>
+</ul>
+<p>A type checker like mypy or pyright reads the code without running it. It expects each attribute to have one type that's true everywhere, and it uses that type to decide which operations are allowed. That's the mismatch: the mode isn't visible in the code. It depends on whether the code happens to run inside <code>make_jaspr</code>. So the same function, with the same input type, can work when called normally and crash when called inside <code>make_jaspr</code>. The checker has no way to tell which mode applies.</p>
+<p>Today's type annotations make this worse in two ways:</p>
+<ul>
+<li><code>.reg</code> is typed as <code>Any</code>, so the checker doesn't check it at all. In static mode that's harmless, but in dynamic mode a call like <code>qv.reg.pop(0)</code> passes the checker and then crashes, with an error message that's hard to understand.</li>
+<li><code>.qs</code> is typed as a union of both session types, so the checker only allows methods that exist on both. In static mode, perfectly fine code like <code>qv.qs.statevector()</code> gets flagged as an error. In dynamic mode, the same call fails with an <code>AttributeError</code> that doesn't explain why.</li>
+</ul>
+<p>As a result, type checkers miss real bugs in dynamic mode and flag correct code in static mode. This proposal has four steps:</p>
 <ol>
 <li><code>ModeMixingError</code>: a clear error when static and dynamic code get mixed.</li>
 <li>Slicing and <code>+</code> instead of <code>pop</code>/<code>insert</code> on <code>.reg</code>.</li>
