@@ -122,22 +122,35 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <li>Add error stubs to <code>TracingQuantumSession</code> for static-only methods like <code>statevector()</code>, so it has every method of <code>QuantumSession</code>. Then <code>.qs</code> can be typed as <code>QuantumSession</code> in both modes, and the checker accepts valid static code like <code>qv.qs.statevector()</code>. If such a call runs in dynamic mode, the stub raises an error saying the method needs static mode.</li>
 </ol>
 <h2 id="motivation">Motivation</h2>
-<p>Take a function that moves the first qubit of a register to the end:</p>
-<div class="highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">rotate_left</span><span class="p">(</span><span class="n">qv</span><span class="p">):</span>
+<p>Take a function that moves the first qubit of a <code>QuantumVariable</code> to the end:</p>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">qrisp</span><span class="w"> </span><span class="kn">import</span> <span class="n">QuantumVariable</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">qrisp.jasp</span><span class="w"> </span><span class="kn">import</span> <span class="n">make_jaspr</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">rotate_left</span><span class="p">():</span>
+    <span class="n">qv</span> <span class="o">=</span> <span class="n">QuantumVariable</span><span class="p">(</span><span class="mi">3</span><span class="p">)</span>
     <span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="mi">0</span><span class="p">))</span>
+
+<span class="n">rotate_left</span><span class="p">()</span>              <span class="c1"># static mode: works</span>
+<span class="n">make_jaspr</span><span class="p">(</span><span class="n">rotate_left</span><span class="p">)()</span>  <span class="c1"># dynamic mode: AttributeError</span>
 </code></pre></div>
-<p>It works in static mode, but it fails in dynamic mode. That's because <code>.reg</code> is a <code>list[Qubit]</code> in static mode and a <code>DynamicQubitArray</code> in dynamic mode, and <code>DynamicQubitArray</code> has no <code>pop</code>, <code>insert</code>, or <code>append</code>. Since neither <code>.reg</code> nor <code>.qs</code> has a real type hint, no type checker warns you.</p>
-<p>This hits two groups:</p>
+<p>The function works in static mode, where <code>.reg</code> is a <code>list[Qubit]</code>. In dynamic mode, <code>.reg</code> is a <code>DynamicQubitArray</code>, which has no <code>pop</code>, <code>insert</code> or <code>append</code>, so the call fails. <code>.reg</code> has no real type hint, so no type checker catches this before the code runs.</p>
+<p>This affects two groups:</p>
 <ol>
 <li>
-<p><strong>Algorithm authors who want their code to run in both modes.</strong> They find the problem at runtime, and the error (<code>'DynamicQubitArray' object has no attribute 'pop'</code>) doesn't say what went wrong or how to fix it.</p>
+<p><strong>Algorithm authors who want their code to run in both modes.</strong> They have no way to tell, while writing code, which operations are safe in both modes. They only find out by running it in dynamic mode, and the error doesn't help them fix it.</p>
 </li>
 <li>
-<p><strong>Anyone using a type checker.</strong> Today <code>.reg</code> is effectively <code>Any</code>, so mypy won't catch <code>qv.reg.pop(0)</code> in traced code, typos, or mode mixing. Qrisp ships <code>py.typed</code>, and making it type safe is a stated goal. These two attributes are the biggest gap.</p>
+<p><strong>Anyone using a type checker.</strong> The checker misses real bugs in dynamic mode and flags valid code in static mode, so users can't trust its output for <code>.reg</code> and <code>.qs</code>. Qrisp ships <code>py.typed</code> and aims to be type safe, and these two attributes are the biggest gap.</p>
 </li>
 </ol>
-<p>More people are using Jasp, and more algorithms target both modes. Each step here is small and useful by itself, so progress doesn't depend on one big rewrite.</p>
-<p>Other RFCs build on this one. The <a href="https://github.com/purva-thakre/qrisp-rfcs/pull/2"><code>QuantumAdder</code> RFC</a> normalizes both adder operands to <code>QubitArray</code>, so the whole adder stack deals with one register interface instead of branching on the static and dynamic register classes. It also lets the adder code drop its own typing aliases (<code>QuantumRegister</code>, <code>OptionalQubit</code>).</p>
+<p>Future algorithms will mostly run in dynamic mode, and code that only works in static mode misses out on three things:</p>
+<ul>
+<li><strong>Scalable compilation:</strong> Jasp traces a function once into an intermediate representation instead of unrolling every gate into a flat circuit. Compilation cost stays manageable for large-scale, fault-tolerant-sized programs.</li>
+<li><strong>Dynamic circuits:</strong> Jasp supports mid-circuit measurement with classical feed-forward, so later operations can depend on measurement outcomes. Repeat-until-success schemes and quantum error correction depend on this.</li>
+<li><strong>Hardware integration:</strong> a Jaspr can be lowered to standard intermediate representations used by hardware vendors and compiler toolchains.</li>
+</ul>
+<div class="alert note"><p class="alert-title">Note</p><p>The <a href="https://github.com/purva-thakre/qrisp-rfcs/pull/2"><code>QuantumAdder</code> RFC</a> builds on the functionality bein introduced in this RFC. With both operands typed as <code>QubitArray</code>, the adder code becomes mode-agnostic and can drop its manually added typing aliases.</p></div>
+
 <h2 id="background-and-current-architecture">Background and current architecture</h2>
 <h3 id="quantumvariable-and-its-two-modes">QuantumVariable and its two modes</h3>
 <p>A <code>QuantumVariable</code> is a group of qubits that represents one value. Subclasses like <code>QuantumFloat</code> add arithmetic. Every <code>QuantumVariable</code> has two key attributes:</p>
