@@ -30,24 +30,36 @@ As a result, type checkers miss real bugs in dynamic mode and flag correct code 
 ## Motivation
 [motivation]: #motivation
 
-Take a function that moves the first qubit of a register to the end:
+Take a function that moves the first qubit of a `QuantumVariable` to the end:
 
 ```python
-def rotate_left(qv):
+from qrisp import QuantumVariable
+from qrisp.jasp import make_jaspr
+
+def rotate_left():
+    qv = QuantumVariable(3)
     qv.reg.append(qv.reg.pop(0))
+
+rotate_left()              # static mode: works
+make_jaspr(rotate_left)()  # dynamic mode: AttributeError
 ```
 
-It works in static mode, but it fails in dynamic mode. That's because `.reg` is a `list[Qubit]` in static mode and a `DynamicQubitArray` in dynamic mode, and `DynamicQubitArray` has no `pop`, `insert`, or `append`. Since neither `.reg` nor `.qs` has a real type hint, no type checker warns you.
+The function works in static mode, where `.reg` is a `list[Qubit]`. In dynamic mode, `.reg` is a `DynamicQubitArray`, which has no `pop`, `insert` or `append`, so the call fails. `.reg` has no real type hint, so no type checker catches this before the code runs.
 
-This hits two groups:
+This affects two groups:
 
-1. **Algorithm authors who want their code to run in both modes.** They find the problem at runtime, and the error (`'DynamicQubitArray' object has no attribute 'pop'`) doesn't say what went wrong or how to fix it.
+1. **Algorithm authors who want their code to run in both modes.** They have no way to tell, while writing code, which operations are safe in both modes. They only find out by running it in dynamic mode, and the error doesn't help them fix it.
 
-2. **Anyone using a type checker.** Today `.reg` is effectively `Any`, so mypy won't catch `qv.reg.pop(0)` in traced code, typos, or mode mixing. Qrisp ships `py.typed`, and making it type safe is a stated goal. These two attributes are the biggest gap.
+2. **Anyone using a type checker.** The checker misses real bugs in dynamic mode and flags valid code in static mode, so users can't trust its output for `.reg` and `.qs`. Qrisp ships `py.typed` and aims to be type safe, and these two attributes are the biggest gap.
 
-More people are using Jasp, and more algorithms target both modes. Each step here is small and useful by itself, so progress doesn't depend on one big rewrite.
+Future algorithms will mostly run in dynamic mode, and code that only works in static mode misses out on three things:
 
-Other RFCs build on this one. The [`QuantumAdder` RFC](https://github.com/purva-thakre/qrisp-rfcs/pull/2) normalizes both adder operands to `QubitArray`, so the whole adder stack deals with one register interface instead of branching on the static and dynamic register classes. It also lets the adder code drop its own typing aliases (`QuantumRegister`, `OptionalQubit`).
+- **Scalable compilation:** Jasp traces a function once into an intermediate representation instead of unrolling every gate into a flat circuit. Compilation cost stays manageable for large-scale, fault-tolerant-sized programs.
+- **Dynamic circuits:** Jasp supports mid-circuit measurement with classical feed-forward, so later operations can depend on measurement outcomes. Repeat-until-success schemes and quantum error correction depend on this.
+- **Hardware integration:** a Jaspr can be lowered to standard intermediate representations used by hardware vendors and compiler toolchains.
+
+> [!NOTE]
+> The [`QuantumAdder` RFC](https://github.com/purva-thakre/qrisp-rfcs/pull/2) builds on the functionality bein introduced in this RFC. With both operands typed as `QubitArray`, the adder code becomes mode-agnostic and can drop its manually added typing aliases.
 
 ## Background and current architecture
 [background-and-current-architecture]: #background-and-current-architecture
