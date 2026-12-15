@@ -8,14 +8,24 @@
 ## Summary
 [summary]: #summary
 
-A `QuantumVariable` can run in two modes: static (normal Python) and dynamic (Jasp tracing). Its `.reg` and `.qs` attributes hold different types in each mode, and right now neither has a useful type hint. So mypy and pyright can't catch mistakes, and in-place list operations on `.reg` (like `pop` and `insert`) break under Jasp with a confusing error.
+A `QuantumVariable` works in two ways: normal Python (static mode) and Jasp tracing (dynamic mode). Depending on which mode it's in, its `.reg` and `.qs` attributes hold different things:
 
-This proposal has four steps:
+- **Static mode:** `.reg` is a plain list, and `.qs` is a `QuantumSession`.
+- **Dynamic mode:** `.reg` is a `DynamicQubitArray`, and `.qs` is a `TracingQuantumSession`.
 
-1. `ModeMixingError`: a clear error when static and dynamic code get mixed.
-2. Slicing and `+` instead of `pop`/`insert` on `.reg`.
-3. A common `QubitArray` base class, so `.reg` has one type.
-4. Error stubs on `TracingQuantumSession`, so static-only methods fail with a helpful message instead of `AttributeError`.
+A type checker like `mypy` or `pyright` reads the code without running it. It expects each attribute to have one type that's true everywhere, and it uses that type to decide which operations are allowed. This is where things diverge, as the code doesn't reveal the mode at all. Whether the code works depends on the execution mode, not on the code itself. The same function, called with the same input type, can succeed in static mode and crash in dynamic mode or vice versa. The checker has no way to tell which mode applies.
+
+Today's type annotations make this worse in two ways:
+
+- **`.reg` is typed as `Any`**, so the checker doesn't check any operation on it. That's harmless in static mode, where `.reg` really is a list. In dynamic mode it lets bugs through: `qv.reg.pop(0)` passes the checker, then fails during tracing with `AttributeError: 'DynamicQubitArray' object has no attribute 'pop'`. Nothing in the error points to dynamic mode as the cause. It only names `DynamicQubitArray`, an internal class users rarely know about.
+- **`.qs` is typed as a union of `QuantumSession` and `TracingQuantumSession`**, so the checker only allows methods that both classes have. This rejects valid code: `statevector()` exists only on `QuantumSession`, so it's only available in static mode. A static-mode call like `qv.qs.statevector()` works at runtime, but the checker still flags it because it can't rule out dynamic mode.
+
+As a result, type checkers miss real bugs in dynamic mode and flag correct code in static mode. This proposal has four steps:
+
+1. `ModeMixingError`: a clear error when a static `QuantumVariable` is used inside a traced function, or a dynamic one outside it. Inside traced code, every `QuantumVariable` is then guaranteed to be dynamic.
+2. Slicing and `+` instead of `pop`/`insert` on `.reg`, so algorithms that change `.reg` in place can be traced with Jasp.
+3. A common `QubitArray` base class, so `.reg` has the same type in both modes. Static registers become a tuple-based `StaticQubitArray`, similar to `DynamicQubitArray`.
+4. Add error stubs to `TracingQuantumSession` for static-only methods like `statevector()`, so it has every method of `QuantumSession`. Then `.qs` can be typed as `QuantumSession` in both modes, and the checker accepts valid static code like `qv.qs.statevector()`. If such a call runs in dynamic mode, the stub raises an error saying the method needs static mode.
 
 ## Motivation
 [motivation]: #motivation
