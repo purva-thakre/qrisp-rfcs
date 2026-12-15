@@ -108,21 +108,25 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <li><strong>Static mode:</strong> <code>.reg</code> is a plain list, and <code>.qs</code> is a <code>QuantumSession</code>.</li>
 <li><strong>Dynamic mode:</strong> <code>.reg</code> is a <code>DynamicQubitArray</code>, and <code>.qs</code> is a <code>TracingQuantumSession</code>.</li>
 </ul>
-<p>A type checker like mypy or pyright reads the code without running it. It expects each attribute to have one type that's true everywhere, and it uses that type to decide which operations are allowed. That's the mismatch: the mode isn't visible in the code. It depends on whether the code happens to run inside <code>make_jaspr</code>. So the same function, with the same input type, can work when called normally and crash when called inside <code>make_jaspr</code>. The checker has no way to tell which mode applies.</p>
+<p>A type checker like <code>mypy</code> or <code>pyright</code> reads the code without running it. It expects each attribute to have one type that's true everywhere, and it uses that type to decide which operations are allowed. This is where things diverge, as the code doesn't reveal the mode at all. Whether the code works depends on the execution mode, not on the code itself. The same function, called with the same input type, can succeed in static mode and crash in dynamic mode or vice versa. The checker has no way to tell which mode applies.</p>
 <p>Today's type annotations make this worse in two ways:</p>
 <ul>
-<li><code>.reg</code> is typed as <code>Any</code>, so the checker doesn't check it at all. In static mode that's harmless, but in dynamic mode a call like <code>qv.reg.pop(0)</code> passes the checker and then crashes, with an error message that's hard to understand.</li>
-<li><code>.qs</code> is typed as a union of both session types, so the checker only allows methods that exist on both. In static mode, perfectly fine code like <code>qv.qs.statevector()</code> gets flagged as an error. In dynamic mode, the same call fails with an <code>AttributeError</code> that doesn't explain why.</li>
+<li><strong><code>.reg</code> is typed as <code>Any</code></strong>, so the checker doesn't check any operation on it. That's harmless in static mode, where <code>.reg</code> really is a list. In dynamic mode it lets bugs through: <code>qv.reg.pop(0)</code> passes the checker, then fails during tracing with <code>AttributeError: 'DynamicQubitArray' object has no attribute 'pop'</code>. Nothing in the error points to dynamic mode as the cause. It only names <code>DynamicQubitArray</code>, an internal class users rarely know about.</li>
+<li><strong><code>.qs</code> is typed as a union of <code>QuantumSession</code> and <code>TracingQuantumSession</code></strong>, so the checker only allows methods that both classes have. This rejects valid code: <code>statevector()</code> exists only on <code>QuantumSession</code>, so it's only available in static mode. A static-mode call like <code>qv.qs.statevector()</code> works at runtime, but the checker still flags it because it can't rule out dynamic mode.</li>
 </ul>
 <p>As a result, type checkers miss real bugs in dynamic mode and flag correct code in static mode. This proposal has four steps:</p>
 <ol>
-<li><code>ModeMixingError</code>: a clear error when static and dynamic code get mixed.</li>
-<li>Slicing and <code>+</code> instead of <code>pop</code>/<code>insert</code> on <code>.reg</code>.</li>
-<li>A common <code>QubitArray</code> base class, so <code>.reg</code> has one type.</li>
-<li>Error stubs on <code>TracingQuantumSession</code>, so static-only methods fail with a helpful message instead of <code>AttributeError</code>.</li>
+<li><code>ModeMixingError</code>: a clear error when a static <code>QuantumVariable</code> is used inside a traced function, or a dynamic one outside it. Inside traced code, every <code>QuantumVariable</code> is then guaranteed to be dynamic.</li>
+<li>Slicing and <code>+</code> instead of <code>pop</code>/<code>insert</code> on <code>.reg</code>, so algorithms that change <code>.reg</code> in place can be traced with Jasp.</li>
+<li>A common <code>QubitArray</code> base class, so <code>.reg</code> has the same type in both modes. Static registers become a tuple-based <code>StaticQubitArray</code>, similar to <code>DynamicQubitArray</code>.</li>
+<li>Add error stubs to <code>TracingQuantumSession</code> for static-only methods like <code>statevector()</code>, so it has every method of <code>QuantumSession</code>. Then <code>.qs</code> can be typed as <code>QuantumSession</code> in both modes, and the checker accepts valid static code like <code>qv.qs.statevector()</code>. If such a call runs in dynamic mode, the stub raises an error saying the method needs static mode.</li>
 </ol>
 <h2 id="motivation">Motivation</h2>
-<p>Take an algorithm that changes <code>.reg</code> in place, like the rotate-right in quantum backtracking. It works in static mode, but it fails in Jasp. That's because <code>.reg</code> is a <code>list[Qubit]</code> in static mode and a <code>DynamicQubitArray</code> in dynamic mode, and <code>DynamicQubitArray</code> has no <code>pop</code>, <code>insert</code>, or <code>append</code>. Since neither <code>.reg</code> nor <code>.qs</code> has a real type hint, no type checker warns you.</p>
+<p>Take a function that moves the first qubit of a register to the end:</p>
+<div class="highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">rotate_left</span><span class="p">(</span><span class="n">qv</span><span class="p">):</span>
+    <span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="mi">0</span><span class="p">))</span>
+</code></pre></div>
+<p>It works in static mode, but it fails in dynamic mode. That's because <code>.reg</code> is a <code>list[Qubit]</code> in static mode and a <code>DynamicQubitArray</code> in dynamic mode, and <code>DynamicQubitArray</code> has no <code>pop</code>, <code>insert</code>, or <code>append</code>. Since neither <code>.reg</code> nor <code>.qs</code> has a real type hint, no type checker warns you.</p>
 <p>This hits two groups:</p>
 <ol>
 <li>
@@ -290,8 +294,8 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <p>One option is to annotate <code>.reg</code> as <code>list[Qubit] | DynamicQubitArray</code>. But with a union, the type checker only allows operations that work on <em>both</em> types. <code>qv.reg[0]</code> is fine, but <code>qv.reg.append(x)</code> becomes a type error everywhere, even in code that only ever runs in static mode. Every list operation would need an <code>isinstance</code> check.</p>
 <div class="highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">f</span><span class="p">(</span><span class="n">reg</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Qubit</span><span class="p">]</span> <span class="o">|</span> <span class="n">DynamicQubitArray</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
     <span class="n">reg</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">q</span><span class="p">)</span>
-    <span class="c1"># error: Item &quot;DynamicQubitArray&quot; of &quot;list[Qubit] | DynamicQubitArray&quot;</span>
-    <span class="c1"># has no attribute &quot;append&quot;</span>
+    <span class="c1"># error: Item "DynamicQubitArray" of "list[Qubit] | DynamicQubitArray"</span>
+    <span class="c1"># has no attribute "append"</span>
     <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">reg</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
         <span class="n">reg</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">q</span><span class="p">)</span>  <span class="c1"># ok, but needed everywhere</span>
 </code></pre></div>
@@ -306,7 +310,7 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <h3 id="step-1-modemixingerror">Step 1: <code>ModeMixingError</code></h3>
 <p><code>ModeMixingError</code> is raised when a static <code>QuantumVariable</code> is used inside a traced function, or a dynamic one is used outside it (for example, after it leaked out through a global).</p>
 <div class="highlight"><pre><span></span><code><span class="k">class</span><span class="w"> </span><span class="nc">ModeMixingError</span><span class="p">(</span><span class="ne">Exception</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;A QuantumVariable was used in a mode it does not belong to.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""A QuantumVariable was used in a mode it does not belong to."""</span>
 </code></pre></div>
 <p>Today, mixing modes either silently does the wrong thing or gives a cryptic error. With this check, the mode belongs to the <em>code region</em>, not the object: inside <code>make_jaspr</code>, every <code>QuantumVariable</code> is guaranteed to be dynamic.</p>
 <p><strong>Example:</strong></p>
@@ -321,8 +325,8 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 
 <span class="c1"># Today: confusing behavior or an opaque JAX error</span>
 <span class="c1"># After Step 1: ModeMixingError with a message like</span>
-<span class="c1">#   &quot;A static QuantumVariable was used inside a traced function.</span>
-<span class="c1">#    Create the variable inside the function passed to make_jaspr.&quot;</span>
+<span class="c1">#   "A static QuantumVariable was used inside a traced function.</span>
+<span class="c1">#    Create the variable inside the function passed to make_jaspr."</span>
 </code></pre></div>
 <p><strong>How the check works.</strong> It compares the two existing patterns: the kind of register the variable has, and whether JAX is tracing right now. If they disagree, the modes are mixed.</p>
 <div class="highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">_check_mode</span><span class="p">(</span><span class="n">qv</span><span class="p">:</span> <span class="n">QuantumVariable</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
@@ -330,15 +334,15 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
     <span class="n">dynamic</span> <span class="o">=</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">qv</span><span class="o">.</span><span class="n">reg</span><span class="p">,</span> <span class="n">DynamicQubitArray</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">tracing</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">dynamic</span><span class="p">:</span>
         <span class="k">raise</span> <span class="n">ModeMixingError</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">&quot;The static QuantumVariable &#39;</span><span class="si">{</span><span class="n">qv</span><span class="o">.</span><span class="n">name</span><span class="si">}</span><span class="s2">&#39; was used inside a traced &quot;</span>
-            <span class="s2">&quot;function. Create the variable inside the function passed to &quot;</span>
-            <span class="s2">&quot;make_jaspr.&quot;</span>
+            <span class="sa">f</span><span class="s2">"The static QuantumVariable '</span><span class="si">{</span><span class="n">qv</span><span class="o">.</span><span class="n">name</span><span class="si">}</span><span class="s2">' was used inside a traced "</span>
+            <span class="s2">"function. Create the variable inside the function passed to "</span>
+            <span class="s2">"make_jaspr."</span>
         <span class="p">)</span>
     <span class="k">if</span> <span class="n">dynamic</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">tracing</span><span class="p">:</span>
         <span class="k">raise</span> <span class="n">ModeMixingError</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">&quot;The dynamic QuantumVariable &#39;</span><span class="si">{</span><span class="n">qv</span><span class="o">.</span><span class="n">name</span><span class="si">}</span><span class="s2">&#39; was used outside the &quot;</span>
-            <span class="s2">&quot;traced function it was created in. Return its measured value &quot;</span>
-            <span class="s2">&quot;from the function instead of the variable itself.&quot;</span>
+            <span class="sa">f</span><span class="s2">"The dynamic QuantumVariable '</span><span class="si">{</span><span class="n">qv</span><span class="o">.</span><span class="n">name</span><span class="si">}</span><span class="s2">' was used outside the "</span>
+            <span class="s2">"traced function it was created in. Return its measured value "</span>
+            <span class="s2">"from the function instead of the variable itself."</span>
         <span class="p">)</span>
 </code></pre></div>
 <p>Both messages say what happened and how to fix it.</p>
@@ -410,30 +414,30 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">overload</span>
 
 <span class="k">class</span><span class="w"> </span><span class="nc">QubitArray</span><span class="p">(</span><span class="n">ABC</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;A register of qubits. Works the same in static and dynamic mode.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""A register of qubits. Works the same in static and dynamic mode."""</span>
 
     <span class="nd">@property</span>
     <span class="nd">@abstractmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">size</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span> <span class="o">|</span> <span class="n">jax</span><span class="o">.</span><span class="n">Array</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">&quot;&quot;&quot;Number of qubits. An int in static mode, a tracer in dynamic mode.&quot;&quot;&quot;</span>
+<span class="w">        </span><span class="sd">"""Number of qubits. An int in static mode, a tracer in dynamic mode."""</span>
 
     <span class="nd">@overload</span>
     <span class="k">def</span><span class="w"> </span><span class="fm">__getitem__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">key</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="n">jax</span><span class="o">.</span><span class="n">Array</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Qubit</span><span class="p">:</span> <span class="o">...</span>
     <span class="nd">@overload</span>
-    <span class="k">def</span><span class="w"> </span><span class="fm">__getitem__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">key</span><span class="p">:</span> <span class="nb">slice</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">&quot;QubitArray&quot;</span><span class="p">:</span> <span class="o">...</span>
+    <span class="k">def</span><span class="w"> </span><span class="fm">__getitem__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">key</span><span class="p">:</span> <span class="nb">slice</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"QubitArray"</span><span class="p">:</span> <span class="o">...</span>
     <span class="nd">@abstractmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="fm">__getitem__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">key</span><span class="p">):</span> <span class="o">...</span>
 
     <span class="nd">@abstractmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="fm">__add__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">other</span><span class="p">:</span> <span class="s2">&quot;QubitArray | list[Qubit]&quot;</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">&quot;QubitArray&quot;</span><span class="p">:</span> <span class="o">...</span>
+    <span class="k">def</span><span class="w"> </span><span class="fm">__add__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">other</span><span class="p">:</span> <span class="s2">"QubitArray | list[Qubit]"</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"QubitArray"</span><span class="p">:</span> <span class="o">...</span>
 
     <span class="nd">@abstractmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="fm">__radd__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">other</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Qubit</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="s2">&quot;QubitArray&quot;</span><span class="p">:</span> <span class="o">...</span>
+    <span class="k">def</span><span class="w"> </span><span class="fm">__radd__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">other</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Qubit</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="s2">"QubitArray"</span><span class="p">:</span> <span class="o">...</span>
 </code></pre></div>
 <p>With the overloads, <code>qv.reg[0]</code> is typed as a <code>Qubit</code> and <code>qv.reg[1:]</code> as a <code>QubitArray</code>.</p>
 <h4 id="staticqubitarray"><code>StaticQubitArray</code></h4>
 <div class="highlight"><pre><span></span><code><span class="k">class</span><span class="w"> </span><span class="nc">StaticQubitArray</span><span class="p">(</span><span class="nb">tuple</span><span class="p">,</span> <span class="n">QubitArray</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;A static register: an immutable tuple of qubits.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""A static register: an immutable tuple of qubits."""</span>
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">size</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
@@ -538,13 +542,13 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <p><strong>What this costs static-only code:</strong> in code that is known to be static, <code>len(qv.reg)</code> or a <code>for</code> loop over <code>qv.reg</code> will also be flagged. It can be narrowed with <code>isinstance(qv.reg, StaticQubitArray)</code>, or <code>qv.size</code> can be used instead. That's the same friction as the union approach, but here it's on purpose: the default is "works in both modes", and static-only code has to say so.</p>
 <h4 id="replacing-the-isinstanceselfreg-list-checks">Replacing the <code>isinstance(self.reg, list)</code> checks</h4>
 <p>Every <code>isinstance(self.reg, list)</code> in the codebase is replaced. Which replacement depends on what the code is asking:</p>
-<div class="highlight"><pre><span></span><code><span class="c1"># &quot;Is this variable static?&quot;</span>
+<div class="highlight"><pre><span></span><code><span class="c1"># "Is this variable static?"</span>
 <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">reg</span><span class="p">,</span> <span class="n">StaticQubitArray</span><span class="p">):</span> <span class="o">...</span>
 
-<span class="c1"># &quot;What&#39;s the size?&quot; (both modes)</span>
+<span class="c1"># "What's the size?" (both modes)</span>
 <span class="n">n</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">reg</span><span class="o">.</span><span class="n">size</span>
 
-<span class="c1"># &quot;Am I tracing right now?&quot; (unchanged)</span>
+<span class="c1"># "Am I tracing right now?" (unchanged)</span>
 <span class="k">if</span> <span class="n">check_for_tracing_mode</span><span class="p">():</span> <span class="o">...</span>
 </code></pre></div>
 <h3 id="step-4-typed-stubs-on-tracingquantumsession">Step 4: Typed stubs on <code>TracingQuantumSession</code></h3>
@@ -556,27 +560,27 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <span class="n">make_jaspr</span><span class="p">(</span><span class="n">main</span><span class="p">)()</span>
 
 <span class="c1"># Today:</span>
-<span class="c1">#   AttributeError: &#39;TracingQuantumSession&#39; object has no attribute &#39;statevector&#39;</span>
+<span class="c1">#   AttributeError: 'TracingQuantumSession' object has no attribute 'statevector'</span>
 <span class="c1"># After Step 4:</span>
-<span class="c1">#   StaticModeOnlyError: &quot;statevector() is only available in static mode.</span>
-<span class="c1">#   This code is running inside make_jaspr().&quot;</span>
+<span class="c1">#   StaticModeOnlyError: "statevector() is only available in static mode.</span>
+<span class="c1">#   This code is running inside make_jaspr()."</span>
 </code></pre></div>
 <p><code>AttributeError</code> doesn't explain why the method is missing. With a stub, (a) mypy knows the method exists and can check how it's called, and (b) the error explains what's going on. Since tracing runs the Python code, the error shows up during <code>make_jaspr</code>, not later.</p>
 <h4 id="the-error-class">The error class</h4>
 <div class="highlight"><pre><span></span><code><span class="k">class</span><span class="w"> </span><span class="nc">StaticModeOnlyError</span><span class="p">(</span><span class="n">ModeMixingError</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;A static-only method was called while tracing.&quot;&quot;&quot;</span>
+<span class="w">    </span><span class="sd">"""A static-only method was called while tracing."""</span>
 </code></pre></div>
 <p>It subclasses <code>ModeMixingError</code>, so <code>except ModeMixingError</code> catches both.</p>
 <h4 id="the-stubs">The stubs</h4>
 <p>Once <code>TracingQuantumSession</code> has every method of <code>QuantumSession</code>, it can become a subclass of <code>QuantumSession</code> (or both can share a base class). Then <code>.qs</code> can be typed as <code>QuantumSession</code>. <code>qv.qs.statevector()</code> type-checks in both modes, and it only raises at runtime in the wrong one.</p>
 <p>With the subclass, the stubs can be generated in a loop. mypy reads the signatures from <code>QuantumSession</code>, so the stubs don't need their own:</p>
-<div class="highlight"><pre><span></span><code><span class="n">_STATIC_ONLY_METHODS</span> <span class="o">=</span> <span class="p">(</span><span class="s2">&quot;statevector&quot;</span><span class="p">,</span> <span class="s2">&quot;compile&quot;</span><span class="p">,</span> <span class="s2">&quot;depth&quot;</span><span class="p">,</span> <span class="s2">&quot;cnot_count&quot;</span><span class="p">,</span> <span class="s2">&quot;to_qiskit&quot;</span><span class="p">,</span> <span class="o">...</span><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><span class="n">_STATIC_ONLY_METHODS</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"statevector"</span><span class="p">,</span> <span class="s2">"compile"</span><span class="p">,</span> <span class="s2">"depth"</span><span class="p">,</span> <span class="s2">"cnot_count"</span><span class="p">,</span> <span class="s2">"to_qiskit"</span><span class="p">,</span> <span class="o">...</span><span class="p">)</span>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_static_only</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">):</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">stub</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>
         <span class="k">raise</span> <span class="n">StaticModeOnlyError</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">&quot;</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">() is only available in static mode. &quot;</span>
-            <span class="s2">&quot;This code is running inside make_jaspr().&quot;</span>
+            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">() is only available in static mode. "</span>
+            <span class="s2">"This code is running inside make_jaspr()."</span>
         <span class="p">)</span>
     <span class="n">stub</span><span class="o">.</span><span class="vm">__name__</span> <span class="o">=</span> <span class="n">name</span>
     <span class="k">return</span> <span class="n">stub</span>
@@ -677,8 +681,8 @@ span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 
 <div class="highlight"><pre><span></span><code><span class="k">class</span><span class="w"> </span><span class="nc">_DeprecatedRegList</span><span class="p">(</span><span class="nb">list</span><span class="p">):</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">pop</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">):</span>
         <span class="n">warnings</span><span class="o">.</span><span class="n">warn</span><span class="p">(</span>
-            <span class="s2">&quot;Changing qv.reg in place is deprecated. Use slicing and + &quot;</span>
-            <span class="s2">&quot;instead, e.g. qv.reg = qv.reg[1:].&quot;</span><span class="p">,</span>
+            <span class="s2">"Changing qv.reg in place is deprecated. Use slicing and + "</span>
+            <span class="s2">"instead, e.g. qv.reg = qv.reg[1:]."</span><span class="p">,</span>
             <span class="ne">DeprecationWarning</span><span class="p">,</span>
             <span class="n">stacklevel</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span>
         <span class="p">)</span>
