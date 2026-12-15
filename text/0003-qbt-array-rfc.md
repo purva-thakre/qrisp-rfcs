@@ -30,7 +30,14 @@ As a result, type checkers miss real bugs in dynamic mode and flag correct code 
 ## Motivation
 [motivation]: #motivation
 
-Take an algorithm that changes `.reg` in place, like the rotate-right in quantum backtracking. It works in static mode, but it fails in Jasp. That's because `.reg` is a `list[Qubit]` in static mode and a `DynamicQubitArray` in dynamic mode, and `DynamicQubitArray` has no `pop`, `insert`, or `append`. Since neither `.reg` nor `.qs` has a real type hint, no type checker warns you.
+Take a function that moves the first qubit of a register to the end:
+
+```python
+def rotate_left(qv):
+    qv.reg.append(qv.reg.pop(0))
+```
+
+It works in static mode, but it fails in dynamic mode. That's because `.reg` is a `list[Qubit]` in static mode and a `DynamicQubitArray` in dynamic mode, and `DynamicQubitArray` has no `pop`, `insert`, or `append`. Since neither `.reg` nor `.qs` has a real type hint, no type checker warns you.
 
 This hits two groups:
 

@@ -22,7 +22,7 @@ jobs:
       - name: Build preview
         if: github.event.action != 'closed'
         run: |
-          python3 -m pip install --quiet markdown pymdown-extensions pygments
+          python3 -m pip install --quiet --upgrade markdown pymdown-extensions pygments
           python3 - <<'PY'
           from pathlib import Path
           import re
