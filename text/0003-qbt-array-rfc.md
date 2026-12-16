@@ -64,129 +64,111 @@ Future algorithms will mostly run in dynamic mode, and code that only works in s
 ## Background and current architecture
 [background-and-current-architecture]: #background-and-current-architecture
 
-### QuantumVariable and its two modes
+### Static and dynamic mode
 
-A `QuantumVariable` is a group of qubits that represents one value. Subclasses like `QuantumFloat` add arithmetic. Every `QuantumVariable` has two key attributes:
+In Qrisp, you work with qubits through a `QuantumVariable`, a group of qubits that holds one value. Subclasses decide what that value is: a `QuantumFloat` holds a fixed-point number, a `QuantumBool` holds a boolean, and they usually come with their own operations, like `+` on two `QuantumFloat`s. Under the hood, every `QuantumVariable` keeps its qubits in `.reg` and its `QuantumSession`, which holds the circuit, in `.qs`.
 
-- **`.reg`**: its qubits
-- **`.qs`**: its `QuantumSession`, the circuit it lives in
+The same code can run in two ways:
 
-In **static mode**, every Python call adds a gate to the circuit right away.
+- **Static mode:** Qrisp builds the circuit gate by gate as your code runs, and every value is known right away.
+- **Dynamic mode:** your function is traced instead of run directly, for example with `@jaspify` or another Jasp decorator. Qrisp runs it once with placeholders called JAX tracers and records each step into a Jaspr. A tracer stands in for a value you'll only know later, such as a measurement result. That's what lets a program act on measurements while the circuit is still running.
 
-In **dynamic mode** (Jasp, via `make_jaspr`), the function runs once with placeholders (JAX tracers) and records every operation into a Jaspr, which can be run later with real-time feedback. You can compute with a tracer, but its value is only known later.
+From the outside, nothing changes between modes for a `QuantumVariable`. Inside, though, `.reg` and `.qs` are different objects that don't support the same operations:
 
-So it's the same class, but the attributes hold different types:
-
-| | Static mode | Dynamic mode (Jasp) |
+| | Static mode | Dynamic mode |
 |---|---|---|
-| `.reg` | `list[Qubit]` | `DynamicQubitArray` (wraps a JAX tracer) |
-| Register size | `len(qv.reg)`, an `int` | `qv.reg.size`, a tracer |
-| `.qs` | `QuantumSession` | `TracingQuantumSession` |
+| `.reg` | `list` of qubits | `DynamicQubitArray` |
+| Indexing, slicing, `+` on `.reg` | ✅ | ✅ |
 | `pop` / `insert` / `append` on `.reg` | ✅ | ❌ |
-| Slicing and `+` on `.reg` | ✅ | ✅ |
-| `qv.qs.statevector()` | ✅ | ❌ `AttributeError` |
+| `.qs` | `QuantumSession` | `TracingQuantumSession` |
+| `qv.qs.statevector()` | ✅ | ❌ |
 
-Most library code is meant to work in both modes, but nothing checks that it does.
+Most library code is meant to run in both modes, so it has to deal with these differences somehow. Today it does that in three ways, and each one has a gap.
 
-Today the annotations in `quantum_variable.py` look like this:
+### Checking the mode
+
+When code needs to behave differently in each mode, it first asks which mode it's in. Qrisp has two ways to ask:
+
+- **True in dynamic mode:** `check_for_tracing_mode()` ignores the variable and only asks JAX whether it's tracing right now.
+- **True in static mode:** `isinstance(self.reg, list)` looks at the variable itself. It's rarely used, because most code detects static mode with `not check_for_tracing_mode()` instead.
+
+This works fine until a variable crosses from one mode into the other. For example, the code below creates a `QuantumVariable` in static mode, then applies a gate to it inside a function traced with `make_jaspr`:
 
 ```python
-reg: Any  # pyright: ignore[reportExplicitAny, reportUninitializedInstanceVariable]
+from qrisp import QuantumVariable, h
+from qrisp.jasp import make_jaspr, check_for_tracing_mode
+
+qv = QuantumVariable(3)   # created in static mode
+
+def main():
+    print("Dynamic mode check =", check_for_tracing_mode())
+    print("Static variable check =", isinstance(qv.reg, list))
+    h(qv[0])              # used in dynamic mode
+
+make_jaspr(main)()
+# Dynamic mode check = True
+# Static variable check = True
+# TypeError: Argument 'qv_0.0' of type '<class 'qrisp.circuit.qubit.Qubit'>' is not a valid JAX type
+```
+
+Inside `main`, JAX is tracing, so `check_for_tracing_mode()` says dynamic. But `qv` was created outside, so its `.reg` is still a list, and `isinstance` says static. Nothing stops the code at this point. It only fails once `h` is applied. In dynamic mode, every gate is recorded as a JAX operation, and JAX only accepts its own value types. `qv[0]` is a plain static `Qubit`, so JAX rejects it, with an error that says nothing about mixed modes. The proposed `ModeMixingError` (Step 1) catches the problem right where it starts and explains what went wrong.
+
+### Assuming `.reg` is a list
+
+Other code doesn't check the mode at all. It assumes `.reg` is a list and edits it in place, for example to rotate qubits or move one qubit between registers:
+
+```python
+# Rotate right: move the last qubit to the front
+qv.reg.insert(0, qv.reg.pop(-1))
+```
+
+That assumption only holds in static mode. Like the `rotate_left` example in the [Motivation](#motivation) section, this code fails in dynamic mode. But nothing about the rotation actually needs static mode. It just needs the same qubits in a different order, and slicing and `+` can build that in both modes. `QuantumVariable.extend` already does this in its dynamic branch, with `self.reg + insertion_qubits`.
+
+Step 2 removes the in-place `pop`, `insert` and `append` calls on `.reg`, which only work in static mode. Instead, it builds a new register with slicing and `+` and assigns it back to `.reg`. For the rotation example above, that will look like `qv.reg = qv.reg[n - 1:] + qv.reg[:n - 1]`, where `n` is the register size.
+
+### Relying on type hints
+
+Both problems so far, mixed modes and in-place edits on `.reg`, only show up when the code runs. A type checker could catch some of this earlier. But a type hint should cover both modes at once, so it has to describe what works in both, and the current hints in `src/qrisp/core/quantum_variable.py` don't:
+
+```python
+reg: Any
 qs: QuantumSession | TracingQuantumSession
 ```
 
-The `Any` on `.reg` is a deliberate opt-out: it admits the problem but doesn't solve it. The union on `.qs` is more accurate, but static-only methods like `statevector()` show up as type errors unless you narrow the type first.
+`Any` on `.reg` is too loose: the type checker accepts every operation, including the `pop` call from the previous section that fails in dynamic mode.
 
-### How the mode is checked today
+The union on `.qs` is too strict. The type checker doesn't know the mode, so it only allows what both session types support. Many of `QuantumSession`'s methods, most of them inherited from `QuantumCircuit`, are missing from `TracingQuantumSession`, and all of these get flagged, even in code that only runs in static mode. Like `statevector()` from the table above, methods for circuit metrics, simulation, compilation and export are all affected.
 
-The code uses two patterns:
-
-```python
-# Pattern 1: check the register type
-if isinstance(self.reg, list):
-    return len(self.reg)       # static
-else:
-    return self.reg.size       # dynamic
-
-# Pattern 2: check whether JAX is tracing
-from qrisp.jasp import check_for_tracing_mode
-if check_for_tracing_mode():
-    ...  # dynamic path
-```
-
-`check_for_tracing_mode()` looks at `jax._src.core.trace_ctx`. It doesn't look at the variable at all. It's used in 30+ places, including `QuantumVariable.__init__`, `extend`, `delete`, and many environment files. The `isinstance(self.reg, list)` check shows up in `size`, `__iter__`, and across the quantum type subclasses.
-
-> [!NOTE]
-> The two patterns can disagree. Pattern 1 asks "what kind of variable is this?" and Pattern 2 asks "is JAX tracing right now?". A static variable used inside `make_jaspr` passes Pattern 1 as static and Pattern 2 as dynamic. That's exactly the mode-mixing case Step 1 turns into a clear error.
-
-### In-place changes to `.reg`
-
-Several algorithms change `.reg` in place with list operations:
+Typing `.reg` as a union, `list[Qubit] | DynamicQubitArray`, would make the same mistake as `.qs`. For example, checking the code below with [`ty`](https://docs.astral.sh/ty/):
 
 ```python
-# quantum backtracking: rotate right (backtracking_tree.py:737)
-self.h.reg.insert(0, self.h.reg.pop(-1))
+from qrisp.circuit.qubit import Qubit
+from qrisp.jasp.tracing_logic.dynamic_qubit_array import DynamicQubitArray
 
-# quantum backtracking: rotate left (backtracking_tree.py:761)
-self.h.reg.append(self.h.reg.pop(0))
+def rotate_left(reg: list[Qubit] | DynamicQubitArray) -> None:
+    reg.append(reg.pop(0))
+    # ty: error[missing-union-attribute]: Attribute `append` is not defined
+    #     on `DynamicQubitArray` in union `list[Qubit] | DynamicQubitArray`
+    # ty: error[missing-union-attribute]: Attribute `pop` is not defined
+    #     on `DynamicQubitArray` in union `list[Qubit] | DynamicQubitArray`
 
-# modular multiplication: transfer LSB (modular_qft_multiplication.py:51-54)
-lsb = from_qv.reg.pop(0)
-...
-to_qv.reg.insert(len(to_qv), lsb)
-
-# ripple division (ripple_division.py:157-160)
-lsb = qv.reg.pop(0)
-qv.reg.insert(len(qv), lsb)
-
-# QuantumVariable.reduce (quantum_variable.py:897)
-self.reg.pop(j)
-```
-
-None of this works in Jasp. Nothing in these algorithms really needs static mode, so they could support Jasp if they didn't use `pop`/`insert`.
-
-The dynamic branch of `QuantumVariable.extend` already avoids in-place changes: it uses `self.reg + insertion_qubits`. So the needed pattern already exists in one place.
-
-### Code that changes
-
-| Code | What it does today | Changed in |
-|------|--------------------|------------|
-| `backtracking_tree.py:737`, `:761` | Rotates `.reg` with `pop`/`insert`/`append` | Step 2 |
-| `modular_qft_multiplication.py:51-54` | Moves the LSB between registers with `pop`/`insert` | Step 2 |
-| `ripple_division.py:157-160` | Moves the LSB with `pop`/`insert` | Step 2 |
-| Adders (carry extraction) | Takes the carry with `pop(-1)` | Step 2 |
-| `QuantumVariable.reduce` (`quantum_variable.py:897`) | Removes a qubit with `pop(j)` | Step 2 |
-| `QuantumVariable.extend` (static branch) | Extends `.reg` in place | Step 2 |
-| `QuantumVariable.size`, `__iter__`, quantum type subclasses | Detect the mode with `isinstance(self.reg, list)` | Step 3 |
-| `jlen` / `jrange` | Treat `list` registers as static | Step 3 |
-| `TracingQuantumSession` | Has no static-only methods | Step 4 |
-
-### Why annotating the union doesn't work
-
-One option is to annotate `.reg` as `list[Qubit] | DynamicQubitArray`. But with a union, the type checker only allows operations that work on *both* types. `qv.reg[0]` is fine, but `qv.reg.append(x)` becomes a type error everywhere, even in code that only ever runs in static mode. Every list operation would need an `isinstance` check.
-
-```python
-def f(reg: list[Qubit] | DynamicQubitArray) -> None:
-    reg.append(q)
-    # error: Item "DynamicQubitArray" of "list[Qubit] | DynamicQubitArray"
-    # has no attribute "append"
+def rotate_left_checked(reg: list[Qubit] | DynamicQubitArray) -> None:
     if isinstance(reg, list):
-        reg.append(q)  # ok, but needed everywhere
+        reg.append(reg.pop(0))
+    # ty: no error
 ```
+
+So `ty` complains about `rotate_left`, even though it works fine in static mode. It's right to worry about dynamic mode, where the code would crash because `DynamicQubitArray` has no `append`. Adding an `isinstance` check, like in `rotate_left_checked`, makes `ty` happy. But in dynamic mode, `reg` isn't a list, so the check is false and the rotation just gets skipped. Nothing warns you, neither `ty` nor an error at runtime. Either way, you lose: you get a type error, or code that quietly does nothing.
+
+The fix is to give each attribute a single type that's correct in both modes:
+
+- **`.reg`:** Step 3 types it as a new `QubitArray` base class. `QubitArray` only offers what works in both modes, such as slicing and `+`. Use something else, like `pop`, and the type checker flags it right away.
+- **`.qs`:** Step 4 types it as `QuantumSession`. For that to be correct, `TracingQuantumSession` gets every static-only method, like `depth()`, as a stub that raises a clear error. The type checker then stops flagging valid static code, and calling one of these methods in dynamic mode explains what went wrong.
 
 ## Proposed design
 [proposed-design]: #proposed-design
 
 There are four steps. Steps 1, 2 and 4 are useful by themselves and can land in any order. Step 3 is the core typing change, and it needs Step 2 first. Until the `pop`/`insert` code is gone, switching static registers to tuples would break it.
-
-```mermaid
-graph LR
-    S1["Step 1: ModeMixingError"]
-    S2["Step 2: slicing instead of pop/insert"]
-    S3["Step 3: QubitArray"]
-    S4["Step 4: TracingQuantumSession stubs"]
-    S2 --> S3
-```
 
 ### Step 1: `ModeMixingError`
 
@@ -618,10 +600,3 @@ Each PR below is self-contained: it lands with its own tests, keeps existing tes
 | 10 | Add `StaticModeOnlyError` and the stubs on `TracingQuantumSession`, with the test that keeps the static-only list complete. | TBD | 1 |
 | 11 | Make `TracingQuantumSession` a subclass of `QuantumSession` (or add a shared base) and annotate `.qs` as `QuantumSession`. | TBD | 10 |
 | 12 | Update docs, changelog, and migration guide. | TBD | all |
-
-Notes:
-
-- PRs 1–6 can run in parallel.
-- PR 9 is the only breaking PR. It waits one minor release after PR 7 so users see the deprecation warnings first.
-- PR 11 depends on [unresolved question 5](#unresolved-questions). If a shared base class is chosen, it may be split into more PRs.
-- The [`QuantumAdder` RFC](https://github.com/purva-thakre/qrisp-rfcs/pull/2) depends on PR 9.
